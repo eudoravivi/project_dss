@@ -29,6 +29,8 @@ def main() -> None:
     ap.add_argument("--ram", type=float, default=4.0, help="limit RAM [GB]")
     ap.add_argument("--trials", type=int, default=15, help="próby Optuna (przy pełnym strojeniu)")
     ap.add_argument("--full-tune", action="store_true", help="wymuś pełne strojenie zamiast retreningu")
+    ap.add_argument("--local", action="store_true",
+                    help="tryb local: 1115 szeregów (ziarno 20); bez tej flagi: cały zbiór")
     ap.add_argument("--store", default=None, help="katalog magazynu modeli (domyślnie ~/.demand_dss/models)")
     args = ap.parse_args()
 
@@ -40,6 +42,7 @@ def main() -> None:
         ram_limit_gb=args.ram,
         n_trials=args.trials,
         retrain=not args.full_tune,
+        local_mode=args.local,
         save_models=True,
         model_store_dir=args.store,
     )

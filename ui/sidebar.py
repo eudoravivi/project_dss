@@ -43,9 +43,13 @@ class SidebarPanel(ctk.CTkScrollableFrame):
         on_export_report: Optional[ExportCallback] = None,
         dark_mode: bool = True,
         width: int = 330,
+        local_mode: bool = False,
         **kwargs: Any,
     ) -> None:
         self._dark_mode = dark_mode
+        self._local_mode = bool(local_mode)
+        self._themed_labels: List[Any] = []
+        self._themed_inputs: List[Any] = []
         palette = get_palette(dark_mode)
         super().__init__(
             master,
@@ -67,7 +71,9 @@ class SidebarPanel(ctk.CTkScrollableFrame):
         self._init_variables()
         self._build_ui()
 
-
+    # ------------------------------------------------------------------
+    # INICJALIZACJA ZMIENNYCH FORMULARZA
+    # ------------------------------------------------------------------
 
     def _init_variables(self) -> None:
         default_workers = min(6, max(1, os.cpu_count() or 4))
@@ -77,6 +83,7 @@ class SidebarPanel(ctk.CTkScrollableFrame):
         self.var_target_col = ctk.StringVar(value="")
         self.var_group_col = ctk.StringVar(value="(Brak — szereg zagregowany)")
 
+        # Horyzont jest stały (4 tygodnie) wg założeń projektu; okno testowe = horyzont
         self.var_horizon = ctk.StringVar(value=str(FIXED_HORIZON_DAYS))
         self.var_seasonal_period = ctk.StringVar(value="7")
         self.var_test_ratio = ctk.StringVar(value=f"= horyzont ({FIXED_HORIZON_DAYS} d)")
@@ -91,16 +98,18 @@ class SidebarPanel(ctk.CTkScrollableFrame):
         self.var_use_xgboost = ctk.BooleanVar(value=True)
         self.var_use_lightgbm = ctk.BooleanVar(value=True)
 
-        self.var_optuna_trials = ctk.StringVar(value="15")
+        self.var_optuna_trials = ctk.StringVar(value="60")
         self.var_max_workers = ctk.StringVar(value=str(default_workers))
         self.var_ram_limit = ctk.StringVar(value="4.0")
 
         self.var_outlier = ctk.StringVar(value="iqr")
         self.var_imputation = ctk.StringVar(value="seasonal_ffill")
         self.var_tmax = ctk.StringVar(value="")
-        self.var_profile = ctk.BooleanVar(value=False)
         self.var_save_models = ctk.BooleanVar(value=True)
 
+    # ------------------------------------------------------------------
+    # BUDOWA INTERFEJSU PANELU BOCZNEGO
+    # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
         palette = get_palette(self._dark_mode)
@@ -179,6 +188,7 @@ class SidebarPanel(ctk.CTkScrollableFrame):
         self.files_textbox.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 10))
         self._render_files_list()
 
+        # --- Sekcja 2: Mapowanie kolumn i horyzont ---
         self._add_section_header(row=5, title="2. Parametry szeregu czasowego")
 
         form_ts = ctk.CTkFrame(self, fg_color="transparent")
@@ -211,6 +221,9 @@ class SidebarPanel(ctk.CTkScrollableFrame):
 
         self.entry_horizon.configure(state="disabled")
         self.entry_test_ratio.configure(state="disabled")
+        # Zbiór testowy jest stały (= horyzont), więc pole jest ukryte (zmienna zostaje dla spójności konfiguracji)
+        for _w in form_ts.grid_slaves(row=5):
+            _w.grid_remove()
 
         # --- Sekcja 3: Wybór modeli i Optuna ---
         self._add_section_header(row=7, title="3. Modele prognostyczne")
@@ -269,16 +282,11 @@ class SidebarPanel(ctk.CTkScrollableFrame):
         )
         self.combo_imputation = self._add_combobox_row(
             form_clean, row=1, label="Imputacja braków:", variable=self.var_imputation,
-            values=["seasonal_ffill", "interpolate", "ffill", "zero"],
+            values=["seasonal_ffill", "ffill", "zero"],
         )
         self.entry_tmax = self._add_entry_row(
             form_clean, row=2, label="T_max [s] (opc.):", variable=self.var_tmax
         )
-        self.chk_profile = ctk.CTkCheckBox(
-            form_clean, text="Profilowanie cProfile", variable=self.var_profile,
-            font=font_small(), checkbox_width=18, checkbox_height=18,
-        )
-        self.chk_profile.grid(row=3, column=0, columnspan=2, sticky="w", pady=3)
         self.chk_save = ctk.CTkCheckBox(
             form_clean, text="Zapisz modele (retrening)", variable=self.var_save_models,
             font=font_small(), checkbox_width=18, checkbox_height=18,
@@ -370,13 +378,15 @@ class SidebarPanel(ctk.CTkScrollableFrame):
         variable: ctk.StringVar,
     ) -> ctk.CTkEntry:
         palette = get_palette(self._dark_mode)
-        ctk.CTkLabel(
+        lbl = ctk.CTkLabel(
             parent,
             text=label,
             font=font_small(),
             text_color=palette["muted"],
             anchor="w",
-        ).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
+        )
+        lbl.grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
+        self._themed_labels.append(lbl)
 
         entry = ctk.CTkEntry(
             parent,
@@ -385,8 +395,10 @@ class SidebarPanel(ctk.CTkScrollableFrame):
             height=28,
             fg_color=palette["input_bg"],
             border_color=palette["border"],
+            text_color=palette["fg"],
         )
         entry.grid(row=row, column=1, sticky="ew", pady=4)
+        self._themed_inputs.append(entry)
         return entry
 
     def _add_combobox_row(
@@ -398,13 +410,15 @@ class SidebarPanel(ctk.CTkScrollableFrame):
         values: List[str],
     ) -> ctk.CTkComboBox:
         palette = get_palette(self._dark_mode)
-        ctk.CTkLabel(
+        lbl = ctk.CTkLabel(
             parent,
             text=label,
             font=font_small(),
             text_color=palette["muted"],
             anchor="w",
-        ).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
+        )
+        lbl.grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
+        self._themed_labels.append(lbl)
 
         combo = ctk.CTkComboBox(
             parent,
@@ -414,9 +428,37 @@ class SidebarPanel(ctk.CTkScrollableFrame):
             height=28,
             fg_color=palette["input_bg"],
             border_color=palette["border"],
+            text_color=palette["fg"],
+            button_color=palette["border"],
+            button_hover_color=palette["muted"],
+            dropdown_fg_color=palette["input_bg"],
+            dropdown_text_color=palette["fg"],
+            dropdown_hover_color=palette["border"],
         )
         combo.grid(row=row, column=1, sticky="ew", pady=4)
+        self._themed_inputs.append(combo)
         return combo
+
+    def apply_theme(self, dark_mode: bool) -> None:
+        """Przekolorowuje pola wpisu, listy wyboru i etykiety panelu po zmianie motywu."""
+        self._dark_mode = bool(dark_mode)
+        palette = get_palette(self._dark_mode)
+        for lbl in self._themed_labels:
+            lbl.configure(text_color=palette["muted"])
+        for w in self._themed_inputs:
+            kwargs = dict(fg_color=palette["input_bg"], border_color=palette["border"], text_color=palette["fg"])
+            if isinstance(w, ctk.CTkComboBox):
+                kwargs.update(
+                    button_color=palette["border"],
+                    button_hover_color=palette["muted"],
+                    dropdown_fg_color=palette["input_bg"],
+                    dropdown_text_color=palette["fg"],
+                    dropdown_hover_color=palette["border"],
+                )
+            w.configure(**kwargs)
+        for box in (getattr(self, "files_textbox", None),):
+            if box is not None:
+                box.configure(fg_color=palette["input_bg"], text_color=palette["fg"], border_color=palette["border"])
 
     # ------------------------------------------------------------------
     # OBSŁUGA PLIKÓW CSV I AUTO-DETEKCJA KOLUMN
@@ -664,6 +706,7 @@ class SidebarPanel(ctk.CTkScrollableFrame):
             "dataset_label": dataset_label,
             "selected_threads": max_workers,
             "ram_limit_gb": ram_limit_gb,
+            "local_mode": self._local_mode,
             "n_trials": optuna_trials,
             "csv_files": csv_list,
             "file_paths": csv_list,
@@ -689,7 +732,6 @@ class SidebarPanel(ctk.CTkScrollableFrame):
             "outlier_method": self.var_outlier.get().strip() or "iqr",
             "imputation_method": self.var_imputation.get().strip() or "seasonal_ffill",
             "tmax_sec": tmax_sec,
-            "enable_profile": bool(self.var_profile.get()),
             "save_models": bool(self.var_save_models.get()),
             "retrain": False,
         }
@@ -772,7 +814,6 @@ class SidebarPanel(ctk.CTkScrollableFrame):
         self.entry_tmax.configure(state=state_inputs)
         self.combo_outlier.configure(state=state_inputs)
         self.combo_imputation.configure(state=state_inputs)
-        self.chk_profile.configure(state=state_inputs)
         self.chk_save.configure(state=state_inputs)
         self.btn_retrain.configure(state=state_inputs)
         self.entry_trials.configure(state=state_inputs)

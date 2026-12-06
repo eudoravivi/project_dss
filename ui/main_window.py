@@ -1,3 +1,14 @@
+"""
+Główne okno aplikacji DSS (DemandForecastingDSSApp) w pakiecie `ui`.
+
+Odpowiada za:
+- układ dwukolumnowy (panel boczny SidebarPanel + obszar analityczny),
+- karty KPI podsumowujące wyniki prognozy, popytu i równoległości,
+- zakładki wizualizacji (Prognoza, Ranking modeli + test DM, Ablacja cech, LPT/Amdahl),
+- uruchamianie `ForecastingPipelineService` w osobnym wątku roboczym z bezpieczną
+  komunikacją zwrotną przez `after()` oraz obsługą przerwania i zamykania okna.
+"""
+
 from __future__ import annotations
 
 import threading
@@ -9,15 +20,21 @@ import customtkinter as ctk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
 
+from dss_app.exporting import dm_text_lines
 from dss_app.forecasting_engine import ForecastingPipelineService, PipelineCancelledError
 from dss_app.models import PipelineConfig, PipelineResult
 from ui.charts import (
     create_ablation_figure,
     create_amdahl_figure,
     create_decomposition_figure,
+    create_dm_figure,
     create_efficiency_figure,
     create_empty_figure,
+    HIER_METHODS,
+    TOTAL_LABEL,
     create_forecast_figure,
+    create_hierarchy_figure,
+    hierarchy_choices,
     create_importance_figure,
 )
 from ui.report_export import export_full_report
@@ -26,11 +43,13 @@ from ui.theme import font_body, font_kpi_value, font_section, font_small, get_pa
 
 
 class DemandForecastingDSSApp(ctk.CTk):
+    """Główne okno koordynujące interfejs użytkownika i potok obliczeniowy DSS."""
 
-    def __init__(self, dark_mode: bool = True) -> None:
+    def __init__(self, dark_mode: bool = True, local_mode: bool = False) -> None:
         super().__init__()
 
         self._dark_mode = dark_mode
+        self._local_mode = bool(local_mode)
         self._service = ForecastingPipelineService()
         self._last_result: Optional[PipelineResult] = None
 
@@ -46,12 +65,16 @@ class DemandForecastingDSSApp(ctk.CTk):
         self._build_layout()
         self._render_initial_placeholders()
 
+    # ------------------------------------------------------------------
+    # KONFIGURACJA OKNA I UKŁADU
+    # ------------------------------------------------------------------
 
     def _configure_window(self) -> None:
         ctk.set_appearance_mode("dark" if self._dark_mode else "light")
         ctk.set_default_color_theme("blue")
 
-        self.title("Demand Forecasting DSS — Wielomodelowy System Wspomagania Decyzji")
+        _mode_txt = "tryb local: 1115 szeregów na zbiór" if self._local_mode else "tryb pełny: cały zbiór"
+        self.title(f"Demand Forecasting DSS — Wielomodelowy System Wspomagania Decyzji ({_mode_txt})")
         self.geometry("1380x850")
         self.minsize(1120, 700)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -66,6 +89,7 @@ class DemandForecastingDSSApp(ctk.CTk):
     def _build_layout(self) -> None:
         palette = get_palette(self._dark_mode)
 
+        # --- Lewy panel konfiguracyjny ---
         self.sidebar = SidebarPanel(
             master=self,
             on_run_pipeline=self._start_pipeline,
@@ -74,10 +98,11 @@ class DemandForecastingDSSApp(ctk.CTk):
             on_export_report=self._export_report,
             dark_mode=self._dark_mode,
             width=335,
+            local_mode=self._local_mode,
         )
         self.sidebar.grid(row=0, column=0, sticky="nsew")
 
-        # Prawy obszar roboczy
+        # --- Prawy obszar roboczy ---
         self.workspace = ctk.CTkFrame(self, fg_color="transparent")
         self.workspace.grid(row=0, column=1, sticky="nsew", padx=16, pady=14)
         self.workspace.grid_columnconfigure(0, weight=1)
@@ -99,7 +124,7 @@ class DemandForecastingDSSApp(ctk.CTk):
         self._kpi_subtitles: List[ctk.CTkLabel] = []
 
         specs = [
-            ("Model Lider (walidacja)", "—", "Oczekiwanie na uruchomienie"),
+            ("Model Lider (RMSE, okna kroczące)", "—", "Oczekiwanie na uruchomienie"),
             ("Dokładność (RMSE / WAPE)", "—", "Brak metryk walidacyjnych"),
             ("Charakterystyka popytu", "—", "Klasyfikacja ADI / CV²"),
             ("Przyspieszenie LPT / Amdahl", "—", "Ułamek sekwencyjny s: —"),
@@ -178,6 +203,8 @@ class DemandForecastingDSSApp(ctk.CTk):
         # Prognoza: wybór SKU nad wykresem (suma dzienna lub pojedynczy szereg)
         self.tab_forecast.grid_rowconfigure(0, weight=0)
         self.tab_forecast.grid_rowconfigure(1, weight=1)
+        self.tab_forecast.grid_columnconfigure(0, weight=1)
+        self.tab_forecast.grid_columnconfigure(1, weight=0)
         self.series_var = ctk.StringVar(value="Wszystkie panele (suma dzienna)")
         self.series_combo = ctk.CTkComboBox(
             self.tab_forecast,
@@ -188,8 +215,14 @@ class DemandForecastingDSSApp(ctk.CTk):
             height=28,
         )
         self.series_combo.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 0))
+        self.method_var = ctk.StringVar(value=HIER_METHODS[0])
+        self.method_combo = ctk.CTkComboBox(
+            self.tab_forecast, variable=self.method_var, values=list(HIER_METHODS),
+            command=lambda _v: self._redraw_forecast(), font=font_small(), height=28, width=190,
+        )
+        self.method_combo.grid(row=0, column=1, sticky="e", padx=(0, 8), pady=(8, 0))
         self.forecast_plot_host = ctk.CTkFrame(self.tab_forecast, fg_color="transparent")
-        self.forecast_plot_host.grid(row=1, column=0, sticky="nsew", padx=8, pady=8)
+        self.forecast_plot_host.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=8, pady=8)
 
         self.ablation_plot_host = ctk.CTkFrame(self.tab_ablation, fg_color="transparent")
         self.ablation_plot_host.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
@@ -229,7 +262,12 @@ class DemandForecastingDSSApp(ctk.CTk):
             border_color=palette["border"],
             wrap="none",
         )
-        self.models_report_box.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
+        self.models_report_box.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self.dm_plot_host = ctk.CTkFrame(self.tab_models, fg_color="transparent")
+        self.dm_plot_host.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        self.tab_models.grid_rowconfigure(0, weight=3)
+        self.tab_models.grid_rowconfigure(1, weight=2)
+        self.tab_models.grid_columnconfigure(0, weight=1)
 
         self.extended_report_box = ctk.CTkTextbox(
             self.tab_extended,
@@ -348,7 +386,16 @@ class DemandForecastingDSSApp(ctk.CTk):
         self.sidebar.show_error(error_message)
         messagebox.showerror("Błąd potoku prognostycznego", error_message)
 
+    # ------------------------------------------------------------------
+    # AKTUALIZACJA KPI, WYKRESÓW I TABEL WYNIKÓW
+    # ------------------------------------------------------------------
+
     def _render_initial_placeholders(self) -> None:
+        self._embed_figure(
+            "dm",
+            self.dm_plot_host,
+            create_empty_figure("Wykres testu Diebolda–Mariano pojawi się po zakończeniu obliczeń.", self._dark_mode),
+        )
         self._embed_figure(
             "forecast",
             self.forecast_plot_host,
@@ -379,6 +426,7 @@ class DemandForecastingDSSApp(ctk.CTk):
         self._embed_figure("decomp", self.decomp_plot_host, create_decomposition_figure(result, dark_mode=self._dark_mode))
         self._set_textbox(self.extended_report_box, self._format_extended_report(result))
         self.sidebar.set_export_enabled(True)
+        self._embed_figure("dm", self.dm_plot_host, create_dm_figure(result, dark_mode=self._dark_mode))
         self._embed_figure(
             "ablation",
             self.ablation_plot_host,
@@ -393,7 +441,7 @@ class DemandForecastingDSSApp(ctk.CTk):
 
     def _populate_selectors(self, result: PipelineResult) -> None:
         sids = getattr(result, "test_series_ids", None)
-        values = ["Wszystkie panele (suma dzienna)"]
+        values = hierarchy_choices(result)
         if sids is not None and len(sids):
             import numpy as _np
 
@@ -411,13 +459,16 @@ class DemandForecastingDSSApp(ctk.CTk):
     def _redraw_forecast(self) -> None:
         if self._last_result is None:
             return
-        self._embed_figure(
-            "forecast",
-            self.forecast_plot_host,
-            create_forecast_figure(
-                self._last_result, dark_mode=self._dark_mode, selected_series=self.series_var.get()
-            ),
-        )
+        choice, method = self.series_var.get(), self.method_var.get()
+        fig = None
+        if choice != TOTAL_LABEL or method != HIER_METHODS[0]:
+            try:
+                fig = create_hierarchy_figure(self._last_result, choice, method, dark_mode=self._dark_mode)
+            except Exception:
+                fig = None
+        if fig is None:
+            fig = create_forecast_figure(self._last_result, dark_mode=self._dark_mode, selected_series=choice)
+        self._embed_figure("forecast", self.forecast_plot_host, fig)
 
     def _redraw_importance(self) -> None:
         if self._last_result is None:
@@ -548,6 +599,27 @@ class DemandForecastingDSSApp(ctk.CTk):
         else:
             L.append("Brak metryk hierarchicznych.")
 
+        rc = getattr(result, "reconciliation_metrics", None)
+        if rc is not None and len(rc):
+            rolling_rc = "p_holm" in rc.columns
+            nw = int(rc["n_windows"].max()) if "n_windows" in rc.columns else 1
+            L += ["", "Uzgadnianie prognoz (bottom-up vs OLS / WLS struktura / WLS wariancja), "
+                  + (f"WAPE [%] uśredniony po {nw} kroczących oknach:" if rolling_rc else "WAPE [%] na oknie testowym:")]
+            L.append("Prognozy bazowe agregatów: wspólna metoda (sezonowy SES na zagregowanej historii); pełny MinT nie jest liczony.")
+            piv = rc.pivot_table(index=["level", "model"], columns="method", values="WAPE", sort=False)
+            order = [c for c in ("bottom-up", "OLS", "WLS struktura", "WLS wariancja") if c in piv.columns]
+            L.append(piv[order].to_string(float_format=lambda v: f"{v:.2f}"))
+            if rolling_rc:
+                sig = rc[(rc["method"] != "bottom-up")]
+                n_sig = int(sig["poprawa_istotna"].sum())
+                L.append("")
+                L.append(f"Istotna poprawa WAPE względem bottom-up (test t na różnicach z okien, jednostronny, Holm w obrębie poziomu): "
+                         f"{n_sig} z {len(sig)} porównań.")
+                if n_sig:
+                    best = sig[sig["poprawa_istotna"]].sort_values("d_WAPE_vs_bottom_up").head(8)
+                    for r in best.itertuples():
+                        L.append(f"  {r.level} | {r.model} | {r.method}: ΔWAPE = {r.d_WAPE_vs_bottom_up:+.2f} p.p. (p Holm = {r.p_holm:.4f})")
+
         L += ["", bar, "3. ZAPASY I EFEKT BYCZEGO BICZA (polityka order-up-to)", bar]
         bw = getattr(result, "bullwhip", {}) or {}
         L.append(f"{'Model':<26} | {'BWE':>8} | {'beta [%]':>10} | {'SS (agreg.)':>12} | {'SS (suma SKU)':>14}")
@@ -585,7 +657,6 @@ class DemandForecastingDSSApp(ctk.CTk):
         lines: List[str] = []
         models_metrics: Dict[str, Dict[str, float]] = getattr(result, "models_metrics", {}) or {}
         models_params: Dict[str, Dict[str, Any]] = getattr(result, "models_params", {}) or {}
-        dm_results: List[Dict[str, Any]] = getattr(result, "dm_test_results", []) or []
         data_summary: Dict[str, Any] = getattr(result, "data_summary", {}) or {}
 
         lines.append("=" * 94)
@@ -612,28 +683,9 @@ class DemandForecastingDSSApp(ctk.CTk):
                 f"{m.get('Bias', 0.0):>8.3f}"
             )
         lines.append("-" * 94)
-        lines.append("* model lider wybrany na zbiorze walidacyjnym (bez wycieku na test). Sortowanie wg RMSE testu.\n")
+        lines.append("* lider = najniższy RMSE na wspólnej próbie wszystkich kroczących okien (jedno kryterium: RMSE); tabela: metryki okna testowego.\n")
 
-        lines.append("=" * 94)
-        lines.append("2. TEST ISTOTNOŚCI STATYSTYCZNEJ DIEBOLD-MARIANO (Z POPRAWKĄ HLN)")
-        lines.append("=" * 94)
-        if not dm_results:
-            lines.append("Brak modeli porównawczych do wykonania testu Diebold-Mariano.\n")
-        else:
-            dm_hdr = f"{'Porównanie (Lider vs Rywal)':<44} | {'DM (SE)':>9} | {'p-val (SE)':>10} | {'DM (AE)':>9} | {'p-val (AE)':>10}"
-            lines.append(dm_hdr)
-            lines.append("-" * 94)
-            for row in dm_results:
-                pair = f"{row['model_1']} vs {row['model_2']}"
-                lines.append(
-                    f"{pair:<44} | "
-                    f"{row['dm_stat_se']:>9.3f} | "
-                    f"{row['p_value_se']:>10.4f} | "
-                    f"{row['dm_stat_ae']:>9.3f} | "
-                    f"{row['p_value_ae']:>10.4f}"
-                )
-                lines.append(f"   -> Wniosek (SE): {row['interpretation']}")
-            lines.append("")
+        lines.extend(dm_text_lines(result))
 
         lines.append("=" * 94)
         lines.append("3. PODSUMOWANIE DANYCH WEJŚCIOWYCH I HIPERPARAMETRÓW MODELI")
@@ -644,10 +696,25 @@ class DemandForecastingDSSApp(ctk.CTk):
             f"Cechy macierzy X: {len(getattr(result, 'feature_names', []))}"
         )
         for name, params in models_params.items():
-            lines.append(f"• {name}: {params}")
+            hp = {k: v for k, v in params.items() if not str(k).startswith("_")}
+            lines.append(f"• {name}: {hp}")
+            if "_n_trials" in params:
+                gain = params.get("_tuning_gain_pct")
+                gain_txt = f"{gain:+.2f}%" if isinstance(gain, (int, float)) and gain == gain else "brak (bez przebiegu bazowego)"
+                lines.append(
+                    f"    strojenie: {params.get('_n_trials')} prób (w tym {params.get('_n_startup_trials')} losowych startowych TPE), "
+                    f"kryterium CV={str(params.get('_tuning_metric', '')).upper()}; "
+                    f"CV domyślne={params.get('_cv_score_default', float('nan')):.4f}, "
+                    f"CV po strojeniu={params.get('_cv_score_tuned', float('nan')):.4f}, zysk={gain_txt}"
+                    + (f"; prób z rozbieżnym wynikiem (NaN/inf, ukaranych): {params.get('_n_nan_trials')}"
+                       if params.get("_n_nan_trials") else "")
+                )
 
         return "\n".join(lines)
 
+    # ------------------------------------------------------------------
+    # ZMIANA MOTYWU I BEZPIECZNE ZAMYKANIE APLIKACJI
+    # ------------------------------------------------------------------
 
     def _on_theme_changed(self, dark_mode: bool) -> None:
         self._dark_mode = dark_mode
@@ -656,6 +723,7 @@ class DemandForecastingDSSApp(ctk.CTk):
 
         self.configure(fg_color=palette["app_bg"])
         self.sidebar.configure(fg_color=palette["sidebar_bg"])
+        self.sidebar.apply_theme(dark_mode)
         self.tabview.configure(fg_color=palette["card_bg"], border_color=palette["border"])
         for box in (self.models_report_box, self.extended_report_box):
             box.configure(

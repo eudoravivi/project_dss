@@ -17,8 +17,7 @@ DENSIFY_ROW_CAP = 20_000_000
 
 M5_CATEGORY_ROWS_THRESHOLD = 5_000_000
 
-M5_SERIES_COUNT = 2000
-M5_SEED = 20
+CSV_CHUNK_ROWS = 5_000_000
 
 M5_MELT_CHUNK_ROWS = 1_500_000
 
@@ -119,6 +118,15 @@ class MultiCSVDataLoader:
         max_series: int = 0,
     ) -> DatasetBundle:
         paths = [str(p) for p in (file_paths or self.default_file_paths)]
+
+        # max_series > 0: próba dokładnie max_series szeregów (losowanie warstwowane, ziarno random_state);
+        # max_series <= 0: CAŁY zbiór, bez losowania i bez sufitu densyfikacji.
+        self._densify_cap: Optional[int] = DENSIFY_ROW_CAP if int(max_series) > 0 else None
+        self.logger.info(
+            "Tryb wczytywania: %s.",
+            f"próba {int(max_series)} szeregów (ziarno {int(random_state)})" if int(max_series) > 0
+            else "cały zbiór (bez losowania szeregów)",
+        )
 
         self._fav_national: Optional[pd.DataFrame] = None
         self._fav_local: List[Tuple[str, pd.DataFrame]] = []
@@ -344,6 +352,40 @@ class MultiCSVDataLoader:
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return {"main": scored[0][2], "aux": [item[2] for item in scored[1:]]}
 
+    def _read_csv_full(self, path: str, sample_df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Wczytuje CAŁY plik CSV porcjami (CSV_CHUNK_ROWS wierszy), na bieżąco zmniejszając typy
+        (int64 -> int32, float64 -> float32, kolumna daty -> datetime64), aby szczytowe zużycie
+        pamięci nie przekraczało kilkukrotności rozmiaru wynikowej ramki. Wartości nie są zmieniane.
+        """
+        dtype: Dict[str, Any] = {}
+        if "StateHoliday" in sample_df.columns:
+            dtype["StateHoliday"] = str
+        date_cols = [c for c in self.DATE_CANDIDATES if c in sample_df.columns][:1]
+        parts: List[pd.DataFrame] = []
+        for chunk in pd.read_csv(path, chunksize=CSV_CHUNK_ROWS, low_memory=False, dtype=dtype or None):
+            for c in date_cols:
+                chunk[c] = pd.to_datetime(chunk[c], errors="coerce")
+            down: Dict[str, Any] = {}
+            for col in chunk.columns:
+                dt = chunk[col].dtype
+                if dt == np.int64:
+                    lo, hi = int(chunk[col].min()), int(chunk[col].max())
+                    if -2_147_483_648 <= lo and hi <= 2_147_483_647:
+                        down[col] = np.int32
+                elif dt == np.float64:
+                    down[col] = np.float32
+            if down:
+                chunk = chunk.astype(down)
+            parts.append(chunk)
+        df_full = pd.concat(parts, ignore_index=True)
+        del parts
+        gc.collect()
+        if "StateHoliday" in df_full.columns:
+            df_full["StateHoliday"] = df_full["StateHoliday"].astype(str)
+        self.logger.info("Wczytano cały plik '%s': %d wierszy, %d kolumn.", os.path.basename(path), len(df_full), df_full.shape[1])
+        return df_full
+
     def _read_main_table_series_aware(
         self,
         path: str,
@@ -366,10 +408,11 @@ class MultiCSVDataLoader:
         max_rows_allowed = max(5_000, int(budget_bytes / max(bytes_per_row, 24.0)))
         max_rows_allowed = min(max_rows_allowed, MAX_ROWS_HARD_CAP)
 
-        if est_total_rows <= max_rows_allowed and file_bytes <= budget_bytes:
-            df_full = pd.read_csv(path, low_memory=False)
-            if "StateHoliday" in df_full.columns:
-                df_full["StateHoliday"] = df_full["StateHoliday"].astype(str)
+        # Tryb pełny (max_series <= 0) oraz szeroki format M5 (próbkowany dopiero w melt()):
+        # wczytanie całego pliku, bez ograniczeń wierszy i bez losowania.
+        is_m5_wide = any(c.startswith("d_") and c[2:].isdigit() for c in sample_df.columns)
+        if int(max_series) <= 0 or is_m5_wide:
+            df_full = self._read_csv_full(path, sample_df)
             return df_full, {
                 "sampled": False,
                 "strategy": "full_dataset",
@@ -409,23 +452,37 @@ class MultiCSVDataLoader:
                 "estimated_total_rows": int(total_rows),
             }
 
-        all_series = list(series_counts.keys())
-        rng.shuffle(all_series)
-        selected_series: set[str] = set()
-        accumulated_rows = 0
-        if int(max_series) > 0 and not any(c.startswith("d_") and c[2:].isdigit() for c in sample_df.columns):
-            selected_series = set(all_series[: int(max_series)])
-            accumulated_rows = sum(series_counts[k] for k in selected_series)
-            all_series_iter = []
+        # Sztywny wymiar próby: min(N, liczba szeregów) pełnych szeregów, losowanie warstwowane
+        # (alokacja proporcjonalna do liczności warstw; warstwa = pierwsza kolumna klucza,
+        # np. sklep), deterministyczne ziarno random_state. Całe historie szeregów zostają nienaruszone.
+        target_series = int(max_series)
+        rng = np.random.default_rng(int(random_state))
+        all_series = sorted(series_counts.keys())
+        if len(all_series) <= target_series:
+            selected_series = set(all_series)
         else:
-            all_series_iter = all_series
-        for sid in all_series_iter:
-            cnt = series_counts[sid]
-            if accumulated_rows + cnt <= max_rows_allowed or not selected_series:
-                selected_series.add(sid)
-                accumulated_rows += cnt
-            if accumulated_rows >= max_rows_allowed:
-                break
+            strata: Dict[str, List[str]] = {}
+            for sid in all_series:
+                strata.setdefault(sid.split("_", 1)[0] if len(key_cols) > 1 else "ALL", []).append(sid)
+            total = len(all_series)
+            quotas = {k: len(v) * target_series / total for k, v in strata.items()}
+            take = {k: int(np.floor(q)) for k, q in quotas.items()}
+            rest = target_series - sum(take.values())
+            for k in sorted(quotas, key=lambda z: quotas[z] - take[z], reverse=True)[:rest]:
+                take[k] += 1
+            selected_series = set()
+            for k, members in strata.items():
+                n_k = min(take[k], len(members))
+                if n_k > 0:
+                    idx = rng.choice(len(members), size=n_k, replace=False)
+                    selected_series.update(members[i] for i in idx)
+        accumulated_rows = sum(series_counts[k] for k in selected_series)
+        if accumulated_rows > max_rows_allowed:
+            self.logger.warning(
+                "Próba %d szeregów (%d wierszy) przekracza budżet RAM (%d wierszy); "
+                "zwiększ limit M_max, aby zachować jednolity wymiar próby.",
+                len(selected_series), accumulated_rows, max_rows_allowed,
+            )
 
         kept_chunks: List[pd.DataFrame] = []
         for chunk in pd.read_csv(path, chunksize=250_000, low_memory=False):
@@ -679,25 +736,27 @@ class MultiCSVDataLoader:
             "total_series": total_series,
         }
 
-        for c in day_cols:
-            if main_df[c].dtype == np.int64:
-                main_df[c] = main_df[c].astype(np.int32)
+        # Konwersja int64 -> int32 jednym wywołaniem (kolumna po kolumnie fragmentowała ramkę
+        # o ~1900 kolumnach dni, co powodowało PerformanceWarning przy dodawaniu `series_id`).
+        int64_day_cols = {c: np.int32 for c in day_cols if main_df[c].dtype == np.int64}
+        if int64_day_cols:
+            main_df = main_df.astype(int64_day_cols)
+        main_df = main_df.copy()  # konsolidacja bloków pamięci (defragmentacja ramki)
 
-        if int(max_series) <= 0 and int(M5_SERIES_COUNT) > 0:
-            max_series = int(M5_SERIES_COUNT)
-        if M5_SEED is not None:
-            random_state = int(M5_SEED)
-        if int(max_series) > 0:
-            target_series = int(max_series)
-        else:
-            target_series = int(round(float(m_max_gb) * 16))
+        random_state = int(random_state)
+        # max_series <= 0 => cały zbiór (bez losowania); > 0 => dokładnie tyle szeregów
+        target_series = int(max_series) if int(max_series) > 0 else total_series
         if total_series > target_series:
             rng = np.random.default_rng(random_state)
             strata_cols = [c for c in ("cat_id", "state_id") if c in main_df.columns]
             if strata_cols:
                 grouped = main_df.groupby(strata_cols, observed=True)
                 sizes = grouped.size()
-                quota = (sizes / sizes.sum() * target_series).round().astype(int)
+                raw_q = sizes / sizes.sum() * target_series
+                quota = np.floor(raw_q).astype(int)
+                # metoda największych reszt: suma kwot = dokładnie target_series
+                for key_ in (raw_q - quota).sort_values(ascending=False).index[: int(target_series - quota.sum())]:
+                    quota.loc[key_] += 1
                 sampled_parts: List[pd.DataFrame] = []
                 for key, grp in grouped:
                     take = int(min(len(grp), max(1, quota.loc[key])))
@@ -916,14 +975,15 @@ class MultiCSVDataLoader:
 
         spans = df.groupby(key_cols, observed=True)[date_col].agg(["min", "max"])
         projected_rows = int(((spans["max"] - spans["min"]).dt.days + 1).sum())
-        allow_sparse = projected_rows <= DENSIFY_ROW_CAP
+        densify_cap = getattr(self, "_densify_cap", DENSIFY_ROW_CAP)
+        allow_sparse = densify_cap is None or projected_rows <= densify_cap
         if not allow_sparse:
             self.logger.warning(
                 "Densyfikacja: prognozowana liczba wierszy %d > limit %d — szeregi bardzo "
                 "sporadyczne (< 20%% dni ze sprzedażą) pozostaną bez uzupełnienia zerami. "
                 "Zmniejsz liczbę szeregów (max_series) lub limit RAM.",
                 projected_rows,
-                DENSIFY_ROW_CAP,
+                densify_cap,
             )
         skipped_sparse = 0
 

@@ -1,10 +1,3 @@
-"""
-Standaryzowany kontener danych współdzielony przez loader, potok cech i silnik ML.
-
-Moduł leży wewnątrz pakietu `dss_app`, aby uniknąć kolizji nazwy `datasets`
-z popularną biblioteką HuggingFace `datasets` (która bywa zainstalowana w środowisku).
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field

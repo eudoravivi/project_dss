@@ -9,10 +9,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from dss_app.exporting import export_results_csv
+from dss_app.exporting import dm_html_sections, export_results_csv
 from dss_app.models import PipelineResult
 from ui.charts import (
     create_ablation_figure,
+    create_dm_figure,
     create_amdahl_figure,
     create_decomposition_figure,
     create_efficiency_figure,
@@ -40,13 +41,14 @@ def export_full_report(result: PipelineResult, out_dir: Optional[str] = None) ->
         "prognoza.png": create_forecast_figure(result),
         "istotnosc_cech.png": create_importance_figure(result),
         "dekompozycja_stl.png": create_decomposition_figure(result),
+        "test_dm.png": create_dm_figure(result),
         "ablacja.png": create_ablation_figure(result),
         "skalowalnosc_lpt_amdahl.png": create_amdahl_figure(result),
         "skalowalnosc_Tp_Sp_Ep.png": create_efficiency_figure(result),
     }
     for name, fig in figures.items():
         path = folder / name
-        fig.savefig(path, dpi=150, facecolor="white")
+        fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight", pad_inches=0.15)
         files.append(str(path))
 
     mm = result.models_metrics or {}
@@ -59,6 +61,7 @@ def export_full_report(result: PipelineResult, out_dir: Optional[str] = None) ->
         "<h2>Metryki na zbiorze testowym</h2>",
         _table(rows, ["Model"] + cols),
     ]
+    parts.append(dm_html_sections(result))
     if result.hierarchy_metrics is not None and len(result.hierarchy_metrics):
         h = result.hierarchy_metrics
         parts += ["<h2>Metryki hierarchiczne</h2>", _table(h.head(60).values.tolist(), list(h.columns))]

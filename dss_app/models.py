@@ -1,3 +1,7 @@
+"""
+Kontrakty danych (DTO) potoku predykcyjnego: konfiguracja wejściowa i wynik końcowy.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -31,6 +35,11 @@ DATASET_OPTIONS: List[str] = [
 
 FIXED_HORIZON_DAYS: int = 28  # stały horyzont predykcji wg założeń projektu (4 tygodnie)
 
+# Tryb "local": każdy zbiór (M5, Rossmann, Favorita) ograniczony do 1115 szeregów (całe historie),
+# losowanie warstwowane z ustalonym ziarnem. Tryb pełny (domyślny): cały zbiór, bez losowania.
+LOCAL_SERIES_COUNT: int = 1115
+LOCAL_SEED: int = 17
+
 
 @dataclass
 class PipelineConfig:
@@ -40,6 +49,9 @@ class PipelineConfig:
     dataset_label: str = "custom_csv"
     selected_threads: int = 4
     ram_limit_gb: float = 4.0
+    local_mode: bool = False  # True: po LOCAL_SERIES_COUNT szeregów na zbiór (ziarno LOCAL_SEED); False: cały zbiór
+    max_series: int = 0  # tylko przy local_mode=False: 0 = cały zbiór; >0 = dokładnie tyle szeregów (testy)
+    sampling_seed: int = LOCAL_SEED  # ziarno losowania próby warstwowej (tryb local)
     n_trials: int = 15
     use_ablation: bool = True
 
@@ -62,19 +74,35 @@ class PipelineConfig:
 
     # Czyszczenie danych
     outlier_method: str = "iqr"  # none | iqr | zscore
-    imputation_method: str = "seasonal_ffill"  # seasonal_ffill | interpolate | ffill | zero
+    imputation_method: str = "seasonal_ffill"  # seasonal_ffill | ffill | zero (przyczynowe)
 
     # Zasoby i wydajność
     tmax_sec: Optional[float] = None  # T_max z problemu decyzyjnego (None = brak limitu)
     sarimax_fit_window: int = 0  # 0 = cała historia; N>0 = ostatnie N obserwacji (szybciej, mniej dokładnie)
     tuning_max_rows: int = 200_000  # limit wierszy treningowych w pojedynczej próbie Optuna
     random_state: int = 42
-    enable_profile: bool = False  # profilowanie cProfile całego potoku
+    scalability_series: int = 24  # liczba szeregów w benchmarku SARIMAX (>= 2*p_max=24, by uniknąć limitu ziarnistości)
+    scalability_repeats: int = 2  # powtórzenia pomiaru T(p) w benchmarku skalowalności (raportowane minimum)
+    rolling_windows: int = 10  # K okien po h dni: 10 x 28 = 280 dni; liczba okien zmniejszana automatycznie przy krótkiej historii
 
     # Cykl życia modeli
     retrain: bool = False  # True = ponowne trenowanie z zapisanymi hiperparametrami (bez Optuna)
     save_models: bool = True
     model_store_dir: Optional[str] = None
+
+
+def effective_max_series(config: "PipelineConfig") -> int:
+    """Liczba szeregów przekazywana do loadera: 1115 w trybie local, 0 (= cały zbiór) w trybie pełnym."""
+    if bool(getattr(config, "local_mode", False)):
+        return LOCAL_SERIES_COUNT
+    return int(getattr(config, "max_series", 0) or 0)
+
+
+def effective_sampling_seed(config: "PipelineConfig") -> int:
+    """Ziarno losowania szeregów: zawsze LOCAL_SEED w trybie local, inaczej sampling_seed."""
+    if bool(getattr(config, "local_mode", False)):
+        return LOCAL_SEED
+    return int(getattr(config, "sampling_seed", LOCAL_SEED))
 
 
 @dataclass
@@ -142,11 +170,12 @@ class PipelineResult:
     feature_importance: Dict[str, pd.DataFrame] = field(default_factory=dict)
     cv_metrics: Optional[pd.DataFrame] = None
     hierarchy_metrics: Optional[pd.DataFrame] = None
+    reconciliation_metrics: Optional[pd.DataFrame] = None
+    hierarchy_nodes: Optional[Dict[str, Any]] = None
     cleaning_report: Dict[str, Any] = field(default_factory=dict)
     decomposition: Optional[Dict[str, Any]] = None
     bullwhip: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     stage_timings: Dict[str, float] = field(default_factory=dict)
-    profile_df: Optional[pd.DataFrame] = None
     feasibility: Dict[str, Any] = field(default_factory=dict)
     memory_report: Dict[str, Any] = field(default_factory=dict)
     predictions_df: Optional[pd.DataFrame] = None

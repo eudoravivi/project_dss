@@ -7,7 +7,7 @@ Zawiera:
   z uzupełnieniem brakujących dat zerami, aby uniknąć zniekształcenia na panelach.
 - Modele jednowymiarowe (Croston/SBA, SARIMAX, Seasonal Naive) estymowane per szereg (series_id)
   w kroczącym protokole h-kroków naprzód (sprawiedliwe porównanie z modelami ML).
-- Modele ML z optymalizacją Optuna (RandomForest, XGBoost, LightGBM), walidacją krzyżową po czasie (PanelTimeSeriesSplit), stratą Tweedie (XGB/LGBM),
+- Modele ML z optymalizacją Optuna (RandomForest, XGBoost, LightGBM; metryka strojenia RMSE), walidacją krzyżową po czasie (PanelTimeSeriesSplit), stratą Tweedie (XGB/LGBM),
   aktywnym subsample_freq dla LightGBM oraz przedziałami ufności opartymi o reszty Out-of-Fold.
 - Selekcję lidera na wydzielonym zbiorze walidacyjnym (brak wycieku selekcji na zbiór testowy).
 - Test statystyczny Diebold-Mariano (DM) z poprawką HLN liczony na szeregu czasowym
@@ -88,9 +88,15 @@ from .data_cleaning import CleaningConfig, clean_panel
 from .data_loader import MultiCSVDataLoader
 from .datasets import DatasetBundle
 from .feature_pipeline import build_features_strict, effective_horizon
-from .hierarchy import evaluate_hierarchy
-from .inventory import bullwhip_analysis
-from .models import FIXED_HORIZON_DAYS, PipelineConfig, PipelineResult
+from .hierarchy import evaluate_hierarchy, evaluate_reconciliation, evaluate_reconciliation_rolling
+from .inventory import bullwhip_analysis, service_level_validation
+from .models import (
+    FIXED_HORIZON_DAYS,
+    PipelineConfig,
+    PipelineResult,
+    effective_max_series,
+    effective_sampling_seed,
+)
 from .parallel import PipelineCancelledError, ResourceMonitor
 from .persistence import ModelStore
 from .sarimax_worker import fit_series as sarimax_fit_series
@@ -150,24 +156,6 @@ class ForecastingPipelineService:
             if timings is not None:
                 timings[name] = timings.get(name, 0.0) + (time.perf_counter() - t0)
 
-    @staticmethod
-    def _profile_to_df(profiler: Any, top: int = 40) -> pd.DataFrame:
-        import pstats
-
-        st = pstats.Stats(profiler)
-        rows = []
-        for (fname, line, func), (cc, nc, tt, ct, _callers) in st.stats.items():  # type: ignore[attr-defined]
-            rows.append(
-                {
-                    "funkcja": f"{os.path.basename(fname)}:{line}({func})",
-                    "wywolania": int(nc),
-                    "czas_wlasny_s": float(tt),
-                    "czas_skumulowany_s": float(ct),
-                }
-            )
-        df = pd.DataFrame(rows).sort_values("czas_skumulowany_s", ascending=False).head(top)
-        return df.reset_index(drop=True)
-
     def run(
         self,
         config: PipelineConfig,
@@ -177,20 +165,7 @@ class ForecastingPipelineService:
         """Uruchamia kompletny potok prognostyczny i zwraca obiekt PipelineResult."""
         self._timings: Dict[str, float] = {}
         self._notes: List[str] = []
-        profiler = None
-        if bool(getattr(config, "enable_profile", False)):
-            import cProfile
-
-            profiler = cProfile.Profile()
-            profiler.enable()
-        try:
-            result = self._run_impl(config, progress_callback, cancel_event)
-        finally:
-            if profiler is not None:
-                profiler.disable()
-        if profiler is not None:
-            result.profile_df = self._profile_to_df(profiler)
-        return result
+        return self._run_impl(config, progress_callback, cancel_event)
 
     def _run_impl(
         self,
@@ -219,7 +194,7 @@ class ForecastingPipelineService:
             bundle, data_summary = self._load_and_prepare_data(config)
         monitor.enforce("po_wczytaniu")
 
-        with self._stage("2. Budżet pamięci RAM (próbkowanie szeregów)"):
+        with self._stage("2. Szacunek zapotrzebowania na RAM"):
             self._apply_memory_budget(bundle, config, data_summary)
 
         # Granice podziału wyznaczane z surowych dat — używane zarówno przez czyszczenie
@@ -234,6 +209,23 @@ class ForecastingPipelineService:
         val_start, test_start, step_days = self._compute_split_boundaries(df_raw["date"], horizon)
         h_steps = max(1, int(math.ceil(horizon / step_days)))
 
+        # Strojenie i uczenie startowe kończą się PRZED najstarszym kroczącym oknem ewaluacyjnym:
+        # hiperparametry nie widzą okresu, na którym liczone są metryki, ranking i testy.
+        n_req_roll = int(getattr(config, "rolling_windows", 10) or 0)
+        if n_req_roll >= 2:
+            _u = np.sort(pd.to_datetime(df_raw["date"]).unique())
+            _i0 = int(np.searchsorted(_u, np.datetime64(pd.Timestamp(test_start)), side="left"))
+            _nw = int(min(n_req_roll, (_i0 - 3 * h_steps) // max(1, h_steps) + 1))
+            if _nw >= 2:
+                _roll_start = pd.Timestamp(_u[_i0 - (_nw - 1) * h_steps])
+                _rows_before = int((pd.to_datetime(df_raw["date"]) < _roll_start).sum())
+                if _rows_before >= 1000 and _roll_start < pd.Timestamp(val_start):
+                    notes.append(
+                        f"Strojenie/uczenie startowe zakończone przed najstarszym z {_nw} kroczących okien "
+                        f"({_roll_start.date()}); zbiór walidacyjny 28 dni nie jest używany do wyboru modelu."
+                    )
+                    val_start = _roll_start
+
         report(0.07, "Czyszczenie danych: braki, wartości odstające (progi tylko z historii)...")
         with self._stage("3. Czyszczenie danych"):
             clean_cfg = CleaningConfig(
@@ -241,7 +233,7 @@ class ForecastingPipelineService:
                 imputation=str(getattr(config, "imputation_method", "seasonal_ffill")),
                 season_steps=max(1, int(round(7 / step_days))),
             )
-            bundle.df, cleaning_report = clean_panel(bundle.df, fit_end=test_start, cfg=clean_cfg)
+            bundle.df, cleaning_report = clean_panel(bundle.df, fit_end=val_start, cfg=clean_cfg)
         gc.collect()
         monitor.snapshot("po_czyszczeniu")
         self._check_cancelled(cancel_event)
@@ -355,6 +347,12 @@ class ForecastingPipelineService:
         if raw_trials is None:
             raw_trials = getattr(config, "optuna_trials", 15)
         n_trials = int(raw_trials)
+        if 0 < n_trials < 20:
+            notes.append(
+                f"Budżet strojenia Optuna ({n_trials} prób) jest mały: TPE wymaga losowej inicjalizacji "
+                f"({max(3, min(10, n_trials // 3))} prób startowych), więc przy tak niewielu próbach wynik jest bliski "
+                "przeszukiwaniu losowemu. Do prac badawczych zalecane >= 20 (najlepiej 60) prób oraz przebieg bazowy (0 prób)."
+            )
         random_state = int(getattr(config, "random_state", 42))
         cv_splits = 5  # stała liczba foldów walidacji krzyżowej po czasie
         tuning_max_rows = int(getattr(config, "tuning_max_rows", 200_000))
@@ -439,6 +437,44 @@ class ForecastingPipelineService:
                 horizon=h_steps,
             )
 
+        # 4b. Kroczące okna testowe (moc statystyczna testów: wiele okien zamiast jednego)
+        rolling_results: Dict[str, Any] = {}
+        ss_calibration: Optional[Dict[str, pd.DataFrame]] = None
+        if int(getattr(config, "rolling_windows", 10) or 0) >= 2:
+            report(0.83, "Kroczące okna testowe: ponowne dopasowanie modeli i testy istotności...")
+            with self._stage("6b. Kroczące okna testowe"):
+                try:
+                    rolling_results = self._run_rolling_origin_evaluation(
+                        evaluations=evaluations, X=X, y=y, timestamps=timestamps, series_ids=series_ids,
+                        n_full=n_full, test_start=test_start, h_steps=h_steps, step_days=step_days,
+                        config=config, cancel_event=cancel_event, random_state=random_state,
+                        n_threads=n_threads, hier_meta=self._hier_meta(meta_df, n_full, series_ids), tuning_end=val_start,
+                    )
+                except PipelineCancelledError:
+                    raise
+                except Exception as exc:
+                    self.logger.warning("Kroczące okna testowe pominięte: %s", exc)
+                    notes.append(f"Kroczące okna testowe pominięte: {exc}")
+                    rolling_results = {}
+            if not rolling_results.get("n_windows"):
+                why = rolling_results.get("reason") or "błąd lub wyłączenie ewaluacji kroczącej"
+                self.logger.warning("Test DM POMINIĘTY (brak kroczących okien): %s", why)
+                notes.append(f"Test DM pominięty: brak kroczących okien ({why}).")
+                rolling_results = {**rolling_results, "reason": why}
+            monitor.enforce("po_kroczacych_oknach")
+        # Wybór lidera: RMSE z kroczących okien (zamiast pojedynczego okna walidacyjnego), gdy są dostępne
+        leader_basis = "walidacja (pojedyncze okno 28 dni) — brak kroczących okien"
+        if rolling_results and rolling_results.get("champion") in evaluations:
+            best_model_name = rolling_results["champion"]
+            best_eval = evaluations[best_model_name]
+            leader_basis = f"RMSE na {rolling_results.get('n_windows')} kroczących oknach"
+        else:
+            notes.append("Lider wybrany wg RMSE z pojedynczego okna walidacyjnego (brak kroczących okien).")
+        ss_calibration = rolling_results.pop("_calibration", None) if rolling_results else None
+        bullwhip_pooled = rolling_results.pop("_bullwhip_pooled", None) if rolling_results else None
+        recon_roll_summary = rolling_results.pop("reconciliation_summary", None) if rolling_results else None
+        recon_roll_windows = rolling_results.pop("reconciliation_per_window", None) if rolling_results else None
+
         # 5. Ablacja
         ablation_results: Dict[str, Any] = {}
         if bool(getattr(config, "use_ablation", True)):
@@ -460,25 +496,61 @@ class ForecastingPipelineService:
 
         # 6. Analizy rozszerzone: hierarchia, bullwhip, dekompozycja STL, istotność cech
         report(0.90, "Ewaluacja hierarchiczna, bullwhip i dekompozycja STL...")
-        cat_test = self._meta_column(meta_df, "group_primary", n_full)
-        store_test = self._meta_column(meta_df, "h_store", n_full)
+        _cs_full = self._hier_cat_store_full(meta_df)
+        cat_test = _cs_full[0][n_full:] if _cs_full is not None else None
+        store_test = _cs_full[1][n_full:] if _cs_full is not None else None
+        _has_cat = meta_df is not None and "group_primary" in meta_df.columns
         preds_for_eval = {n: ev.y_pred for n, ev in evaluations.items()}
         with self._stage("8. Hierarchia / bullwhip / STL"):
             try:
                 hierarchy_df = evaluate_hierarchy(
-                    y_test, preds_for_eval, ts_test, categories=cat_test, stores=store_test
+                    y_test, preds_for_eval, ts_test, categories=cat_test if _has_cat else None, stores=store_test
                 )
             except Exception as exc:  # raport pomocniczy nie może zatrzymać potoku
                 self.logger.warning("Ewaluacja hierarchiczna pominięta: %s", exc)
                 hierarchy_df = None
+            reconciliation_df = None
+            hierarchy_nodes = None
+            try:
+                if cat_test is not None and store_test is not None:
+                    _full_cat, _full_store = _cs_full
+                    _sid_all = np.asarray(series_ids).astype(str)
+                    _hist = pd.DataFrame({
+                        "date": pd.to_datetime(timestamps[:n_full]), "sid": _sid_all[:n_full],
+                        "store": _full_store[:n_full], "cat": _full_cat[:n_full], "y": np.asarray(y, float)[:n_full],
+                    })
+                    _test = pd.DataFrame({
+                        "date": pd.to_datetime(ts_test), "sid": _sid_all[n_full:],
+                        "store": _full_store[n_full:], "cat": _full_cat[n_full:], "y": np.asarray(y_test, float),
+                    })
+                    reconciliation_df, hierarchy_nodes = evaluate_reconciliation(
+                        _hist, _test, preds_for_eval, return_nodes=True)
+            except Exception as exc:
+                self.logger.warning("Uzgadnianie prognoz hierarchicznych pominięte: %s", exc)
+            if recon_roll_summary is not None:
+                reconciliation_df = recon_roll_summary
             lead_steps = max(1, int(round(float(getattr(config, "lead_time_days", 7)) / step_days)))
             try:
                 bullwhip = bullwhip_analysis(
-                    ts_test, sid_test, y_test, preds_for_eval, lead_time_steps=lead_steps
+                    ts_test, sid_test, y_test, preds_for_eval, lead_time_steps=lead_steps,
+                    calibration=ss_calibration,
+                    service_level=float(getattr(config, "service_level", 0.95)),
                 )
             except Exception as exc:
                 self.logger.warning("Analiza bullwhip pominięta: %s", exc)
                 bullwhip = {}
+            # BWE i beta% z ciągłego szeregu wszystkich kroczących okien (K*h dni); wartości z okna testowego
+            # zachowane w polach *_test_window. Zapas bezpieczeństwa pozostaje liczony jak dotąd (okno testowe).
+            if bullwhip_pooled:
+                for _name, _bp in bullwhip_pooled.items():
+                    _b = bullwhip.get(_name)
+                    if not isinstance(_b, dict) or not isinstance(_bp, dict):
+                        continue
+                    for _k in ("bullwhip_ratio", "bullwhip_pct", "bullwhip_ratio_flat"):
+                        _b[_k + "_test_window"] = _b.get(_k)
+                        _b[_k] = _bp.get(_k)
+                    _b["bwe_n_days"] = _bp.get("n_days")
+                    _b["bwe_basis"] = "wszystkie kroczące okna"
             try:
                 decomposition = stl_decompose_aggregate(
                     ts_full_train, y_full_train, period=max(2, int(round(7 / step_days)) if step_days < 7 else 52)
@@ -503,6 +575,9 @@ class ForecastingPipelineService:
                 config=config,
                 cancel_event=cancel_event,
                 group_values=sid_full_train,
+                timestamps=ts_full_train,
+                horizon_steps=h_steps,
+                monitor=monitor,
             )
 
         # 8. Zapis modeli (cykl życia: retrening / aktualizacja)
@@ -537,15 +612,36 @@ class ForecastingPipelineService:
         monitor.snapshot("koniec")
 
         tmax = getattr(config, "tmax_sec", None)
-        bench_t = amdahl_lpt_results.get("empirical_times_sec") or []
+        # Projekcja czasu całego potoku dla p wątków/procesów: czas etapów równoległych skalowany
+        # zmierzonym przyspieszeniem etapu (z benchmarku na realnych etapach), reszta potoku szeregowo.
+        stages_b = amdahl_lpt_results.get("stages") or {}
         bench_p = amdahl_lpt_results.get("worker_counts") or []
+
+        def _speed_at(stage: Optional[Dict[str, Any]], p: int) -> float:
+            if not stage or p not in stage["worker_counts"]:
+                return 1.0
+            return float(stage["empirical_speedup"][stage["worker_counts"].index(p)])
+
+        t_sarimax = sum(ev.train_time_sec for n, ev in evaluations.items() if n.startswith("SARIMAX"))
+        t_ml = sum(ev.train_time_sec for n, ev in evaluations.items() if n.endswith("(Optuna)"))
+        t_rest = max(0.0, total_elapsed - t_sarimax - t_ml)
+        p0 = min(bench_p, key=lambda q: abs(q - n_threads)) if bench_p else 1
+        projected: Dict[int, float] = {}
+        for p in bench_p:
+            projected[int(p)] = (
+                t_rest
+                + t_sarimax * _speed_at(stages_b.get("sarimax"), p0) / max(_speed_at(stages_b.get("sarimax"), p), 1e-9)
+                + t_ml * _speed_at(stages_b.get("model_training"), p0) / max(_speed_at(stages_b.get("model_training"), p), 1e-9)
+            )
         feasibility: Dict[str, Any] = {
             "tmax_sec": tmax,
             "elapsed_sec": total_elapsed,
+            "n_threads_used": n_threads,
             "feasible": (None if not tmax else bool(total_elapsed <= float(tmax))),
             "model_train_times_sec": {n: ev.train_time_sec for n, ev in evaluations.items()},
-            "min_p_meeting_tmax_benchmark": (
-                next((p for p, t in zip(bench_p, bench_t) if t <= float(tmax)), None) if tmax else None
+            "projected_pipeline_time_sec": projected,
+            "min_p_meeting_tmax_projection": (
+                next((p for p in bench_p if projected[int(p)] <= float(tmax)), None) if tmax else None
             ),
         }
         if tmax and not feasibility["feasible"]:
@@ -556,7 +652,11 @@ class ForecastingPipelineService:
 
         memory_report = {
             "ram_limit_gb": ram_limit,
-            "peak_rss_gb": monitor.peak_gb,
+            "peak_rss_gb": monitor.peak_gb,  # proces główny + procesy potomne (pula SARIMAX)
+            "peak_rss_gb_by_stage": {
+                st_n: st.get("peak_rss_gb_by_p", {}) for st_n, st in (amdahl_lpt_results.get("stages") or {}).items()
+            },
+            "includes_child_processes": True,
             "snapshots_gb": dict(monitor.snapshots),
             "within_limit": bool(monitor.peak_gb <= ram_limit) if monitor.peak_gb > 0 else None,
         }
@@ -572,12 +672,12 @@ class ForecastingPipelineService:
 
         report(
             1.0,
-            f"Zakończono obliczenia w {total_elapsed:.2f} s. Lider (wg walidacji): {best_model_name}.",
+            f"Zakończono obliczenia w {total_elapsed:.2f} s. Lider ({leader_basis}): {best_model_name}.",
         )
 
         stage_timings = dict(self._timings)
         stage_timings["Razem"] = total_elapsed
-        return self._build_pipeline_result(
+        pipeline_result = self._build_pipeline_result(
             config=config,
             evaluations=evaluations,
             best_model_name=best_model_name,
@@ -596,6 +696,7 @@ class ForecastingPipelineService:
                 "feature_importance": feature_importance,
                 "cv_metrics": cv_metrics,
                 "hierarchy_metrics": hierarchy_df,
+                "reconciliation_metrics": reconciliation_df,
                 "cleaning_report": cleaning_report,
                 "decomposition": decomposition,
                 "bullwhip": bullwhip,
@@ -613,10 +714,29 @@ class ForecastingPipelineService:
                 "train_series_ids": sid_full_train,
             },
         )
+        setattr(pipeline_result, "rolling_results", rolling_results)
+        setattr(pipeline_result, "reconciliation_per_window", recon_roll_windows)
+        setattr(pipeline_result, "hierarchy_nodes", hierarchy_nodes)
+        return pipeline_result
 
     # ------------------------------------------------------------------
     # POMOCNICZE: PODZIAŁ, BUDŻET RAM, MODELE REFERENCYJNE
     # ------------------------------------------------------------------
+
+    NO_CATEGORY = "brak_kategorii"
+
+    @staticmethod
+    def _hier_cat_store_full(meta_df: Any) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """(kategoria, sklep) dla wszystkich wierszy. Gdy zbiór nie ma kategorii (np. Favorita bez items.csv),
+        a ma sklep, kategoria = stała (poziom kategorii jest wtedy pomijany w hierarchii)."""
+        if meta_df is None or "h_store" not in meta_df.columns:
+            return None
+        store = meta_df["h_store"].astype(str).to_numpy()
+        if "group_primary" in meta_df.columns:
+            cat = meta_df["group_primary"].astype(str).to_numpy()
+        else:
+            cat = np.full(len(store), ForecastingPipelineService.NO_CATEGORY, dtype=object)
+        return cat, store
 
     @staticmethod
     def _meta_column(meta_df: Optional[pd.DataFrame], col: str, n_full: int) -> Optional[np.ndarray]:
@@ -654,8 +774,9 @@ class ForecastingPipelineService:
         self, bundle: Any, config: PipelineConfig, data_summary: Dict[str, Any]
     ) -> None:
         """
-        Gdy szacowane zapotrzebowanie na RAM (macierz cech + kopie robocze) przekracza ~60%
-        limitu M_max, liczba szeregów jest redukowana (losowanie warstwowane po kategorii).
+        Szacuje zapotrzebowanie na RAM (macierz cech + kopie robocze). Liczba szeregów jest wyznaczana
+        wyłącznie przez tryb uruchomienia (local: 1115 szeregów, pełny: cały zbiór), więc ta funkcja
+        NIE redukuje już liczby szeregów; przy przekroczeniu ~60% limitu zapisuje ostrzeżenie.
         """
         df = bundle.df
         ram_limit = float(getattr(config, "ram_limit_gb", 4.0))
@@ -665,34 +786,17 @@ class ForecastingPipelineService:
         n_feat = 45 + 3 * n_exog
         est_gb = n_rows * (n_feat * 12 + 64) / (1024**3)
         data_summary["estimated_ram_gb"] = est_gb
-        budget = 0.6 * ram_limit
-        if est_gb <= budget or n_series <= 12:
-            return
-        keep_frac = max(budget / est_gb, 12.0 / n_series)
-        rng = np.random.default_rng(int(getattr(config, "random_state", 42)))
-        sid = df["series_id"].astype(str)
-        uniq = pd.Index(sid.unique())
-        if "group_primary" in df.columns:
-            cat_of = df.drop_duplicates("series_id").set_index(df.drop_duplicates("series_id")["series_id"].astype(str))["group_primary"].astype(str)
-            cat_of = cat_of.reindex(uniq)
-            keep = []
-            for _, grp in cat_of.groupby(cat_of.values):
-                k = max(1, int(round(len(grp) * keep_frac)))
-                keep.extend(rng.choice(grp.index.to_numpy(), size=min(k, len(grp)), replace=False))
-        else:
-            k = max(12, int(round(n_series * keep_frac)))
-            keep = list(rng.choice(uniq.to_numpy(), size=min(k, n_series), replace=False))
-        keep_set = set(map(str, keep))
-        bundle.df = df.loc[sid.isin(keep_set).to_numpy()].reset_index(drop=True)
-        if hasattr(bundle.df["series_id"], "cat"):
-            bundle.df["series_id"] = bundle.df["series_id"].cat.remove_unused_categories()
-        gc.collect()
-        data_summary["n_rows"] = int(len(bundle.df))
-        data_summary["n_series"] = len(keep_set)
-        self._notes.append(
-            f"Limit RAM {ram_limit:.1f} GB: oszacowano {est_gb:.1f} GB — ograniczono liczbę szeregów "
-            f"z {n_series} do {len(keep_set)} (losowanie warstwowane po kategorii)."
-        )
+        data_summary["n_rows"] = n_rows
+        data_summary["n_series"] = n_series
+        if est_gb > 0.6 * ram_limit:
+            self.logger.warning(
+                "Szacunkowe zapotrzebowanie na RAM %.1f GB przekracza 60%% limitu %.1f GB (%d szeregów, %d wierszy).",
+                est_gb, ram_limit, n_series, n_rows,
+            )
+            self._notes.append(
+                f"Szacunkowe zapotrzebowanie na RAM: {est_gb:.1f} GB przy limicie {ram_limit:.1f} GB "
+                f"({n_series} szeregów); liczba szeregów nie została zmniejszona."
+            )
 
     def _evaluate_baselines(
         self,
@@ -778,6 +882,10 @@ class ForecastingPipelineService:
                         kwargs[pname] = m_max_gb
                     elif pname == "horizon":
                         kwargs[pname] = horizon
+                    elif pname == "max_series":
+                        kwargs[pname] = effective_max_series(config)
+                    elif pname == "random_state":
+                        kwargs[pname] = effective_sampling_seed(config)
                 loaded = fn(file_paths, **kwargs)
                 break
 
@@ -830,10 +938,10 @@ class ForecastingPipelineService:
             if group_col and group_col in df.columns:
                 if group_col.lower() == "store" and "Dept" in df.columns:
                     df["series_id"] = df[group_col].astype(str) + "_" + df["Dept"].astype(str)
-                elif group_col.lower() == "store_nbr" and "family" in df.columns:
-                    df["series_id"] = df[group_col].astype(str) + "_" + df["family"].astype(str)
                 elif group_col.lower() == "store_nbr" and "item_nbr" in df.columns:
                     df["series_id"] = df[group_col].astype(str) + "_" + df["item_nbr"].astype(str)
+                elif group_col.lower() == "store_nbr" and "family" in df.columns:
+                    df["series_id"] = df[group_col].astype(str) + "_" + df["family"].astype(str)
                 else:
                     df = df.rename(columns={group_col: "series_id"})
             else:
@@ -1436,7 +1544,10 @@ class ForecastingPipelineService:
         random_state: int = 42,
         fixed_params: Optional[Dict[str, Any]] = None,
         cancel_event: Optional[threading.Event] = None,
+        tuning_metric: str = "rmse",
     ) -> Optional[ModelEvaluation]:
+        # Metryka strojenia Optuna (`tuning_metric`): domyślnie RMSE, spójnie z wyborem lidera i ze stratą
+        # estymującą wartość oczekiwaną (Tweedie/Poisson); dostępna także "wape".
 
         if model_key == "xgboost" and not HAS_XGBOOST:
             self.logger.warning("Pominięto XGBoost — pakiet xgboost nie jest zainstalowany.")
@@ -1528,7 +1639,16 @@ class ForecastingPipelineService:
         def wape(yt: np.ndarray, yp: np.ndarray) -> float:
             return float(np.sum(np.abs(yt - yp)) / max(float(np.sum(np.abs(yt))), 1e-9))
 
+        def rmse_fn(yt: np.ndarray, yp: np.ndarray) -> float:
+            return float(np.sqrt(np.mean((np.asarray(yt, float) - np.asarray(yp, float)) ** 2)))
+
+        _tuning_key = str(tuning_metric).strip().lower()
+        if _tuning_key not in ("rmse", "wape"):
+            raise ValueError(f"Nieobsługiwana metryka strojenia: {tuning_metric!r} (dozwolone: 'rmse', 'wape').")
+        tuning_score = rmse_fn if _tuning_key == "rmse" else wape
+
         best_params: Dict[str, Any] = {}
+        tuning_info: Dict[str, Any] = {}
         if fixed_params:
             best_params = {k: v for k, v in dict(fixed_params).items() if not str(k).startswith("_")}
         elif HAS_OPTUNA and n_trials > 0 and len(X_train_core) >= 15:
@@ -1537,8 +1657,13 @@ class ForecastingPipelineService:
                 tr, va = subsample_rows(tr, cap, rng), subsample_rows(va, cap, rng)
                 if len(tr) >= 10 and len(va) >= 1:
                     folds.append((tr, va))
-            sampler = optuna.samplers.TPESampler(seed=random_state)
+            # TPE (Bergstra i in. 2011) zaczyna od losowej inicjalizacji; przy małym budżecie domyślne 10 prób
+            # startowych oznaczałoby przeszukiwanie losowe, więc liczba prób startowych jest skalowana do budżetu.
+            n_startup = int(max(3, min(10, n_trials // 3)))
+            sampler = optuna.samplers.TPESampler(seed=random_state, n_startup_trials=n_startup)
             study = optuna.create_study(direction="minimize", sampler=sampler)
+
+            nan_trials: List[int] = []
 
             def objective(trial: "optuna.Trial") -> float:
                 self._check_cancelled(cancel_event)
@@ -1576,12 +1701,29 @@ class ForecastingPipelineService:
                 scores: List[float] = []
                 for tr_idx, va_idx in folds:
                     est = fit_safe(params, X_train_core.iloc[tr_idx], y_train_core[tr_idx])
-                    scores.append(wape(y_train_core[va_idx], predict(est, X_train_core.iloc[va_idx])))
-                return float(np.mean(scores)) if scores else float("inf")
+                    scores.append(tuning_score(y_train_core[va_idx], predict(est, X_train_core.iloc[va_idx])))
+                val = float(np.mean(scores)) if scores else float("inf")
+                if not np.isfinite(val):
+                    # rozbieżny zestaw parametrów (np. tweedie z dużym learning_rate -> predykcje inf/NaN):
+                    # kara zamiast awarii próby, aby TPE uczył się omijać ten obszar
+                    nan_trials.append(int(trial.number))
+                    return 1e9
+                return val
 
             if folds:
                 study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
                 best_params = dict(study.best_params)
+                # przebieg bazowy (parametry domyślne) na tych samych foldach: miara zysku ze strojenia
+                base_scores = []
+                for tr_idx, va_idx in folds:
+                    est_b = fit_safe({}, X_train_core.iloc[tr_idx], y_train_core[tr_idx])
+                    base_scores.append(tuning_score(y_train_core[va_idx], predict(est_b, X_train_core.iloc[va_idx])))
+                base_cv = float(np.mean(base_scores)) if base_scores else float("nan")
+                tuning_info = {
+                    "_n_trials": int(n_trials), "_n_startup_trials": n_startup, "_n_nan_trials": len(nan_trials), "_tuning_metric": _tuning_key,
+                    "_cv_score_tuned": float(study.best_value), "_cv_score_default": base_cv,
+                    "_tuning_gain_pct": float((base_cv - study.best_value) / base_cv * 100.0) if base_cv and np.isfinite(base_cv) and base_cv > 0 else float("nan"),
+                }
 
         val_estimator = fit_safe(best_params, X_train_core, y_train_core)
         val_pred = predict(val_estimator, X_val)
@@ -1631,6 +1773,7 @@ class ForecastingPipelineService:
             lower_ci = np.maximum(0.0, lower_ci)
 
         params_out = dict(best_params)
+        params_out.update(tuning_info)
         params_out["_loss"] = (
             "tweedie" if use_tweedie else (f"rf:{rf_criterion['v']}" if is_rf else "squared_error")
         )
@@ -1721,6 +1864,73 @@ class ForecastingPipelineService:
         )
 
 
+    # ------------------------------------------------------------------
+    # RODZINY PORÓWNAŃ, KOREKTA HOLMA, WERDYKTY
+    # ------------------------------------------------------------------
+    FAMILY_ML_CLASSICAL = "ML vs klasyczny"
+    FAMILY_ML_ML = "ML vs ML"
+    FAMILY_CHAMPION = "lider vs reszta"
+    ALPHA_TESTS = 0.05
+
+    @staticmethod
+    def _is_ml_model_name(name: str) -> bool:
+        """Modele uczenia maszynowego strojone Optuną: Random Forest, XGBoost, LightGBM."""
+        return str(name).endswith("(Optuna)")
+
+    @classmethod
+    def _comparison_pairs(cls, names: List[str], champion: Optional[str] = None) -> List[Tuple[str, str, str]]:
+        """
+        Pary porównań (model_1, model_2, rodzina).
+        Rodzina 1 (potwierdzająca): każdy model ML vs każdy model nieuczeniowy (naiwny, MA7, SES, Croston, SARIMAX).
+        Rodzina 2 (uzupełniająca): modele ML między sobą.
+        Awaryjnie (brak podziału ML / klasyczne): lider vs pozostałe.
+        """
+        ml = [n for n in names if cls._is_ml_model_name(n)]
+        classical = [n for n in names if not cls._is_ml_model_name(n)]
+        pairs: List[Tuple[str, str, str]] = []
+        for m in ml:
+            for c in classical:
+                pairs.append((m, c, cls.FAMILY_ML_CLASSICAL))
+        for a in range(len(ml)):
+            for b in range(a + 1, len(ml)):
+                pairs.append((ml[a], ml[b], cls.FAMILY_ML_ML))
+        if not pairs and champion is not None:
+            pairs = [(champion, n, cls.FAMILY_CHAMPION) for n in names if n != champion]
+        return pairs
+
+    @staticmethod
+    def _holm_adjust(pvals) -> np.ndarray:
+        """Skorygowane wartości p metodą Holma–Bonferroniego (kontrola FWER); NaN pomijane."""
+        p = np.asarray(pvals, dtype=float)
+        out = np.full(p.shape, np.nan, dtype=float)
+        ok = np.where(np.isfinite(p))[0]
+        m = len(ok)
+        if m == 0:
+            return out
+        order = ok[np.argsort(p[ok], kind="mergesort")]
+        running = 0.0
+        for rank, idx in enumerate(order):
+            running = max(running, min(1.0, (m - rank) * float(p[idx])))
+            out[idx] = running
+        return out
+
+    @classmethod
+    def _apply_holm_by_family(cls, rows: List[Dict[str, Any]], mapping: Dict[str, str]) -> None:
+        """Korekta Holma osobno w każdej rodzinie porównań i osobno dla każdej miary (kolumna p)."""
+        for fam in sorted({r["family"] for r in rows}):
+            idx = [k for k, r in enumerate(rows) if r["family"] == fam]
+            for src, dst in mapping.items():
+                adj = cls._holm_adjust([rows[k].get(src, float("nan")) for k in idx])
+                for pos, k in enumerate(idx):
+                    rows[k][dst] = float(adj[pos])
+
+    @classmethod
+    def _winner(cls, stat: float, p_adj: float) -> str:
+        """Kto jest istotnie lepszy: model_1 (statystyka < 0), model_2 (> 0) lub brak (p_Holm >= alfa)."""
+        if not np.isfinite(p_adj) or p_adj >= cls.ALPHA_TESTS or not np.isfinite(stat) or stat == 0.0:
+            return "brak"
+        return "model_1" if stat < 0 else "model_2"
+
     def _run_diebold_mariano_comparisons(
         self,
         evaluations: Dict[str, ModelEvaluation],
@@ -1729,53 +1939,458 @@ class ForecastingPipelineService:
         horizon: int,
     ) -> List[Dict[str, Any]]:
         """
-        Porównuje lidera (wybranego na walidacji) ze wszystkimi rywalami na nietkniętym
-        zbiorze testowym, agregując różnice strat po unikalnych dniach testowych
-        i stosując rzeczywisty horyzont `h = horizon`.
+        Test Diebolda–Mariano z poprawką HLN na nietkniętym zbiorze testowym (pojedyncze okno).
+
+        Porównania: każdy model ML vs każdy model nieuczeniowy (rodzina potwierdzająca, 3 x 5 = 15 par
+        przy pełnym zestawie modeli) oraz modele ML między sobą (rodzina uzupełniająca). Różnice strat
+        d_t = L(model_1) - L(model_2) agregowane są po dniach testowych; ujemna statystyka DM oznacza
+        mniejszą stratę model_1. Wartości p korygowane metodą Holma osobno w rodzinie i osobno dla straty
+        kwadratowej (SE ~ RMSE) i bezwzględnej (AE ~ MAE/WAPE). Uwaga: na jednym oknie 28 dni test ma
+        niską moc; podstawą wniosków jest ewaluacja na kroczących oknach.
         """
-        results: List[Dict[str, Any]] = []
-        champ = evaluations[champion_name]
         dates_ser = pd.Series(pd.to_datetime(test_timestamps))
+        errs = {
+            n: np.asarray(ev.y_true, dtype=float) - np.asarray(ev.y_pred, dtype=float)
+            for n, ev in evaluations.items()
+        }
+        rows: List[Dict[str, Any]] = []
+        for m1, m2, fam in self._comparison_pairs(list(evaluations.keys()), champion_name):
+            e1, e2 = errs[m1], errs[m2]
+            df_loss = pd.DataFrame({"date": dates_ser, "d_se": (e1 ** 2) - (e2 ** 2), "d_ae": np.abs(e1) - np.abs(e2)})
+            daily = df_loss.groupby("date", sort=True).mean()
+            dm_se = self._diebold_mariano_from_loss_diff(daily["d_se"].to_numpy(dtype=float), h=horizon)
+            dm_ae = self._diebold_mariano_from_loss_diff(daily["d_ae"].to_numpy(dtype=float), h=horizon)
+            rows.append({
+                "family": fam, "model_1": m1, "model_2": m2, "n_days": int(len(daily)),
+                "dm_stat_se": dm_se["dm_stat"], "p_value_se": dm_se["p_value"],
+                "dm_stat_ae": dm_ae["dm_stat"], "p_value_ae": dm_ae["p_value"],
+                "p_one_se": dm_se["p_value_one_sided"], "p_one_ae": dm_ae["p_value_one_sided"],
+                "significant_5pct_se": dm_se["p_value"] < 0.05,   # bez korekty (zachowane dla zgodności)
+                "significant_5pct_ae": dm_ae["p_value"] < 0.05,
+            })
+        self._apply_holm_by_family(rows, {"p_value_se": "p_value_se_holm", "p_value_ae": "p_value_ae_holm",
+                                          "p_one_se": "p_one_se_holm", "p_one_ae": "p_one_ae_holm"})
+        for r in rows:
+            r["winner_se_holm"] = self._winner(r["dm_stat_se"], r["p_value_se_holm"])
+            r["winner_ae_holm"] = self._winner(r["dm_stat_ae"], r["p_value_ae_holm"])
+            r["significant_holm_se"] = r["winner_se_holm"] != "brak"
+            r["significant_holm_ae"] = r["winner_ae_holm"] != "brak"
 
-        for rival_name, rival in evaluations.items():
-            if rival_name == champion_name:
-                continue
+            def _lab(w: str) -> str:
+                return "brak istotnej różnicy" if w == "brak" else f"istotnie lepszy {r['model_1'] if w == 'model_1' else r['model_2']}"
 
-            e1 = np.asarray(champ.y_true, dtype=float) - np.asarray(champ.y_pred, dtype=float)
-            e2 = np.asarray(rival.y_true, dtype=float) - np.asarray(rival.y_pred, dtype=float)
+            r["interpretation"] = (
+                f"Po korekcie Holma (alfa=0,05, rodzina: {r['family']}): SE - {_lab(r['winner_se_holm'])}; "
+                f"AE - {_lab(r['winner_ae_holm'])}."
+            )
+            r["wniosek"] = r["interpretation"]
+        return rows
 
-            # Agregacja przekrojowa po dacie -> jednowymiarowy szereg czasowy różnic strat d_t
-            df_loss = pd.DataFrame(
-                {
-                    "date": dates_ser,
-                    "d_se": (e1**2) - (e2**2),
-                    "d_ae": np.abs(e1) - np.abs(e2),
-                }
-            )
-            daily_loss = df_loss.groupby("date", sort=True).mean()
+    @staticmethod
+    def _hier_meta(meta_df: Any, n_full: int, series_ids: np.ndarray) -> Optional[Dict[str, np.ndarray]]:
+        """Etykiety sklep/kategoria dla wszystkich wierszy (do hierarchii); None gdy brak metadanych."""
+        try:
+            cs = ForecastingPipelineService._hier_cat_store_full(meta_df)
+            if cs is None:
+                return None
+            return {"cat": cs[0], "store": cs[1]}
+        except Exception:
+            return None
 
-            dm_se = self._diebold_mariano_from_loss_diff(
-                d=daily_loss["d_se"].to_numpy(dtype=float),
-                h=horizon,
+    def _run_rolling_origin_evaluation(
+        self,
+        evaluations: Dict[str, ModelEvaluation],
+        X: pd.DataFrame,
+        y: np.ndarray,
+        timestamps: np.ndarray,
+        series_ids: np.ndarray,
+        n_full: int,
+        test_start: pd.Timestamp,
+        h_steps: int,
+        step_days: int,
+        config: PipelineConfig,
+        cancel_event: Optional[threading.Event] = None,
+        random_state: int = 42,
+        n_threads: int = 4,
+        hier_meta: Optional[Dict[str, np.ndarray]] = None,
+        tuning_end: Optional[pd.Timestamp] = None,
+    ) -> Dict[str, Any]:
+        """
+        Kroczące okna testowe (rolling-origin): K kolejnych, rozłącznych okien o długości horyzontu,
+        kończących się na końcu danych. Okno 0 = standardowe okno testowe; okna 1..K-1 leżą tuż przed nim.
+
+        - Modele ML: hiperparametry stałe (z Optuny), parametry modelu dopasowywane od nowa wyłącznie
+          na wierszach sprzed początku danego okna (`clone` + `fit`); okno 0 = wynik główny.
+        - Modele referencyjne (Naive, MA7, SES) i Croston: parametry (α) estymowane na danych sprzed
+          najstarszego okna; prognozy w każdym punkcie korzystają tylko z obserwacji do t-h.
+        - SARIMAX: rzędy (AIC) i parametry estymowane OD NOWA przed każdym oknem, wyłącznie na danych sprzed
+          okna (tak samo jak modele ML); prognoza w t korzysta wyłącznie z obserwacji do t-h. Koszt: K pełnych
+          dopasowań SARIMAX (wyłączane: `config.rolling_sarimax = False`).
+        Na wspólnej próbie (szereg x dzień x okno) liczone są: DM (szereg dzienny po K oknach, HLN z h),
+        test Wilcoxona na różnicach błędów per szereg oraz bootstrapowy przedział ufności
+        (losowanie całych szeregów) dla różnicy WAPE i RMSE lidera względem rywala.
+
+        UWAGA metodyczna: hiperparametry Optuny były dobierane na danych sprzed okna walidacyjnego, które
+        obejmują okresy wcześniejszych okien; obciążenie dotyczy wyłącznie hiperparametrów (nie parametrów
+        modeli) i, jako optymistyczne dla modeli ML względem baz referencyjnych, jest zaznaczone w raporcie.
+        """
+        n_req = int(getattr(config, "rolling_windows", 10) or 0)
+        ts_arr = pd.to_datetime(pd.Series(timestamps)).to_numpy()
+        uniq = np.unique(ts_arr)
+        i0 = int(np.searchsorted(uniq, np.datetime64(pd.Timestamp(test_start)), side="left"))
+        min_hist = 3 * h_steps
+        n_win = int(min(n_req, (i0 - min_hist) // max(1, h_steps) + 1))
+        if n_win < 2:
+            return {"n_windows": 0, "reason": "zbyt krótka historia na kroczące okna testowe"}
+
+        row_start = []
+        for j in range(n_win):
+            s_j = uniq[i0 - j * h_steps]
+            row_start.append(int(np.searchsorted(ts_arr, s_j, side="left")))
+        row_end = [len(y)] + row_start[:-1]
+        pool0 = row_start[-1]
+        n_pool = len(y) - pool0
+        if row_start[-1] < 1000:
+            return {"n_windows": 0, "reason": "zbyt mało wierszy treningowych przed najstarszym oknem"}
+
+        pool_idx = np.arange(pool0, len(y))
+        y_pool = np.asarray(y[pool_idx], dtype=float)
+        sid_pool = np.asarray(series_ids)[pool_idx].astype(str)
+        date_pool = ts_arr[pool_idx]
+        win_id = np.empty(n_pool, dtype=np.int32)       # 0 = okno testowe (najnowsze), K-1 = najstarsze
+        for j in range(n_win):
+            win_id[row_start[j] - pool0: row_end[j] - pool0] = j
+        non_negative = float(np.min(y[:pool0])) >= 0.0
+
+        preds: Dict[str, np.ndarray] = {}
+
+        # --- Modele referencyjne ---
+        base_kinds = [k for k in ("naive", "ma7", "ses") if any(
+            n.startswith({"naive": "Naive", "ma7": "Średnia", "ses": "Wygładzanie"}[k]) for n in evaluations)]
+        if base_kinds:
+            fit_mask = np.arange(len(y)) < pool0
+            res = compute_baseline_predictions(
+                y_all=y, timestamps=timestamps, series_ids=series_ids, h_steps=h_steps,
+                step_days=step_days, kinds=base_kinds, fit_mask=fit_mask,
             )
-            dm_ae = self._diebold_mariano_from_loss_diff(
-                d=daily_loss["d_ae"].to_numpy(dtype=float),
-                h=horizon,
+            for name, d in res.items():
+                p = np.asarray(d["pred"], dtype=float)[pool_idx]
+                preds[name] = np.maximum(0.0, p) if non_negative else p
+
+        # --- Croston / SBA ---
+        if "Croston (SBA)" in evaluations:
+            self._check_cancelled(cancel_event)
+            m = np.zeros(len(y), dtype=bool)
+            m[pool0:] = True
+            cr = self._fit_predict_croston_panel(
+                y_all=y, timestamps=timestamps, series_ids=series_ids, val_mask=m, test_mask=m,
+                horizon=h_steps, alpha=float(getattr(config, "croston_alpha", 0.15)), use_sba=True,
             )
-            results.append(
-                {
-                    "model_1": champion_name,
-                    "model_2": rival_name,
-                    "dm_stat_se": dm_se["dm_stat"],
-                    "p_value_se": dm_se["p_value"],
-                    "significant_5pct_se": dm_se["p_value"] < 0.05,
-                    "dm_stat_ae": dm_ae["dm_stat"],
-                    "p_value_ae": dm_ae["p_value"],
-                    "significant_5pct_ae": dm_ae["p_value"] < 0.05,
-                    "interpretation": dm_se["interpretation"],
-                }
+            preds["Croston (SBA)"] = np.asarray(cr.y_pred, dtype=float)
+
+        # --- SARIMAX: ponowne dopasowanie (rzędy wg AIC i parametry) przed każdym oknem, tylko na danych sprzed okna ---
+        # Symetrycznie do modeli ML (Tashman 2000: ocena kroczącym początkiem; każdy model re-estymowany przed oknem).
+        sar_names = [n for n in evaluations if n.startswith("SARIMAX")]
+        if sar_names and bool(getattr(config, "rolling_sarimax", True)):
+            sar_out = np.zeros(n_pool, dtype=float)
+            for j in range(n_win - 1, -1, -1):          # od najstarszego okna do najnowszego
+                self._check_cancelled(cancel_event)
+                m_train = np.zeros(len(y), dtype=bool)
+                m_train[:row_start[j]] = True
+                m_win = np.zeros(len(y), dtype=bool)
+                m_win[row_start[j]:row_end[j]] = True
+                sar_ev = self._fit_predict_sarimax_panel(
+                    y_all=y, X_all=X, timestamps=timestamps, series_ids=series_ids,
+                    train_core_mask=m_train, val_mask=np.zeros(len(y), dtype=bool),
+                    full_train_mask=m_train, test_mask=m_win, horizon=h_steps,
+                    seasonal_period=int(getattr(config, "seasonal_period", 7)), n_threads=n_threads,
+                    cancel_event=cancel_event, fit_window=int(getattr(config, "sarimax_fit_window", 0)),
+                )
+                pj = np.asarray(sar_ev.y_pred, dtype=float)
+                sar_out[row_start[j] - pool0: row_end[j] - pool0] = pj[-(row_end[j] - row_start[j]):]
+                self.logger.info("SARIMAX: okno kroczące %d/%d dopasowane ponownie.", n_win - j, n_win)
+            preds[sar_names[0]] = sar_out
+
+        # --- Modele ML: ponowne dopasowanie parametrów przed każdym oknem, hiperparametry stałe ---
+        rng = np.random.default_rng(random_state)
+        ml_names = [
+            n for n, ev in evaluations.items()
+            if not ev.is_baseline and ev.fitted_estimator is not None and hasattr(ev.fitted_estimator, "fit")
+            and n.endswith("(Optuna)")
+        ]
+        for name in ml_names:
+            ev = evaluations[name]
+            is_rf = name.startswith("Random Forest")
+            out = np.zeros(n_pool, dtype=float)
+            for j in range(n_win):
+                self._check_cancelled(cancel_event)
+                a, b = row_start[j] - pool0, row_end[j] - pool0
+                if j == 0:
+                    out[a:b] = np.asarray(ev.y_pred, dtype=float)       # wynik główny (okno testowe)
+                    continue
+                n_tr = row_start[j]
+                if is_rf and n_tr > 500_000:
+                    idx = np.sort(rng.choice(n_tr, size=500_000, replace=False))
+                    Xtr, ytr = X.iloc[idx], y[idx]
+                else:
+                    Xtr, ytr = X.iloc[:n_tr], y[:n_tr]
+                Xte = X.iloc[row_start[j]:row_end[j]]
+                if is_rf and not RF_NAN_OK:
+                    Xtr, Xte = Xtr.fillna(0.0), Xte.fillna(0.0)
+                est = clone(ev.fitted_estimator)
+                est.fit(Xtr, ytr)
+                p = np.asarray(est.predict(Xte), dtype=float)
+                out[a:b] = np.maximum(0.0, p) if non_negative else p
+                del est, Xtr, Xte
+                gc.collect()
+            preds[name] = out
+
+        if len(preds) < 2:
+            return {"n_windows": 0, "reason": "mniej niż dwa modele w ewaluacji kroczącej"}
+
+        # --- Metryki: per okno i łącznie ---
+        def _m(yt: np.ndarray, yp: np.ndarray) -> Dict[str, float]:
+            e = yt - yp
+            return {
+                "MAE": float(np.mean(np.abs(e))),
+                "RMSE": float(np.sqrt(np.mean(e ** 2))),
+                "WAPE": float(np.sum(np.abs(e)) / max(float(np.sum(np.abs(yt))), 1e-9) * 100.0),
+                "Bias_pct": float((np.sum(yp) - np.sum(yt)) / max(float(np.sum(np.abs(yt))), 1e-9) * 100.0),
+                "n_obs": int(len(yt)),
+            }
+
+        window_starts = [str(pd.Timestamp(uniq[i0 - j * h_steps]).date()) for j in range(n_win)]
+        per_window: List[Dict[str, Any]] = []
+        pooled: List[Dict[str, Any]] = []
+        for name, p in preds.items():
+            for j in range(n_win):
+                msk = win_id == j
+                per_window.append({"model": name, "window": j, "window_start": window_starts[j], **_m(y_pool[msk], p[msk])})
+            pooled.append({"model": name, **_m(y_pool, p)})
+
+        # --- Diagnostyka obciążenia sumy prognoz (poziom agregatu: suma po szeregach, dzień po dniu) ---
+        bias_diag: List[Dict[str, Any]] = []
+        _dfa = pd.DataFrame({"date": date_pool, "y": y_pool})
+        for name, p in preds.items():
+            _dfa["p"] = p
+            agg = _dfa.groupby("date", sort=True)[["y", "p"]].sum()
+            sy = max(float(agg["y"].abs().sum()), 1e-9)
+            agg_wape = float((agg["y"] - agg["p"]).abs().sum() / sy * 100.0)
+            bias_pct = float((agg["p"].sum() - agg["y"].sum()) / sy * 100.0)
+            per_win = []
+            for j in range(n_win):
+                mk = win_id == j
+                per_win.append(float((p[mk].sum() - y_pool[mk].sum()) / max(abs(y_pool[mk].sum()), 1e-9) * 100.0))
+            same_sign = int(sum(1 for b in per_win if np.sign(b) == np.sign(bias_pct)))
+            flag = bool(abs(bias_pct) > 5.0 and same_sign >= max(1, int(0.8 * n_win)))
+            bias_diag.append({
+                "model": name, "agg_wape_pct": agg_wape, "sum_bias_pct": bias_pct,
+                "windows_same_sign": same_sign, "n_windows": int(n_win), "systematic_bias": flag,
+                "direction": ("zaniżenie sumy" if bias_pct < 0 else "zawyżenie sumy") if flag else "brak systematycznego obciążenia",
+            })
+
+        # --- Testy istotności: każdy model ML vs każdy model nieuczeniowy (+ ML vs ML), korekta Holma ---
+        # Lider = najniższy RMSE na wspólnej próbie WSZYSTKICH kroczących okien (jedno kryterium: RMSE)
+        champion = min(pooled, key=lambda r: r["RMSE"])["model"]
+        codes, uniq_s = pd.factorize(sid_pool, sort=False)
+        n_s = len(uniq_s)
+        cnt = np.bincount(codes, minlength=n_s).astype(float)
+        sum_y = np.bincount(codes, weights=np.abs(y_pool), minlength=n_s)
+        n_boot = int(getattr(config, "bootstrap_reps", 1000) or 1000)
+        brng = np.random.default_rng(random_state + 7)
+        boot_idx = [brng.integers(0, n_s, n_s) for _ in range(n_boot)]
+
+        def _wilc(d: np.ndarray) -> float:
+            if not np.any(d != 0.0):
+                return 1.0
+            try:
+                return float(stats.wilcoxon(d, zero_method="wilcox", alternative="two-sided").pvalue)
+            except Exception:
+                return float("nan")
+
+        def _boot_p(diff: np.ndarray) -> float:
+            """Dwustronna wartość p z rozkładu bootstrapowego różnicy (percentylowa)."""
+            nb = len(diff)
+            lo = (1.0 + float(np.sum(diff <= 0.0))) / (nb + 1.0)
+            hi = (1.0 + float(np.sum(diff >= 0.0))) / (nb + 1.0)
+            return float(min(1.0, 2.0 * min(lo, hi)))
+
+        def _test_pair(m1: str, m2: str, fam: str) -> Dict[str, Any]:
+            e1 = y_pool - preds[m1]
+            e2 = y_pool - preds[m2]
+            # (a) DM na dziennym szeregu różnic strat po K oknach (n = K*h dni), HLN z h
+            dfl = pd.DataFrame({"date": date_pool, "d_se": e1 ** 2 - e2 ** 2, "d_ae": np.abs(e1) - np.abs(e2)})
+            daily = dfl.groupby("date", sort=True).mean()
+            dm_se = self._diebold_mariano_from_loss_diff(daily["d_se"].to_numpy(float), h=h_steps)
+            dm_ae = self._diebold_mariano_from_loss_diff(daily["d_ae"].to_numpy(float), h=h_steps)
+            # odporność na zależność wewnątrz okna: DM (HLN) i test t na średnich okien; wniosek wymaga obu (p = max)
+            bb_se = self._window_level_t_p(daily["d_se"].to_numpy(float), n_win)
+            bb_ae = self._window_level_t_p(daily["d_ae"].to_numpy(float), n_win)
+            for _dm, _bb in ((dm_se, bb_se), (dm_ae, bb_ae)):
+                _dm["p_hln"], _dm["p_hln_one"] = _dm["p_value"], _dm["p_value_one_sided"]
+                _dm["p_value"] = max(_dm["p_value"], _bb["p_two"])
+                _dm["p_value_one_sided"] = max(_dm["p_value_one_sided"], _bb["p_one"])
+            # (b) poziom szeregów: różnice średnich błędów per szereg + Wilcoxon
+            a1 = np.bincount(codes, weights=np.abs(e1), minlength=n_s)
+            a2 = np.bincount(codes, weights=np.abs(e2), minlength=n_s)
+            s1 = np.bincount(codes, weights=e1 ** 2, minlength=n_s)
+            s2 = np.bincount(codes, weights=e2 ** 2, minlength=n_s)
+            d_ae_s, d_se_s = (a1 - a2) / cnt, (s1 - s2) / cnt
+            # (c) bootstrap klastrowy po szeregach: różnica WAPE [p.p.] i RMSE
+            w_diff = np.empty(n_boot)
+            r_diff = np.empty(n_boot)
+            for bi, ix in enumerate(boot_idx):
+                sy = sum_y[ix].sum()
+                nn = cnt[ix].sum()
+                w_diff[bi] = (a1[ix].sum() - a2[ix].sum()) / max(sy, 1e-9) * 100.0
+                r_diff[bi] = math.sqrt(s1[ix].sum() / nn) - math.sqrt(s2[ix].sum() / nn)
+            w_pt = (a1.sum() - a2.sum()) / max(sum_y.sum(), 1e-9) * 100.0
+            r_pt = math.sqrt(s1.sum() / cnt.sum()) - math.sqrt(s2.sum() / cnt.sum())
+            w_lo, w_hi = np.percentile(w_diff, [2.5, 97.5])
+            r_lo, r_hi = np.percentile(r_diff, [2.5, 97.5])
+            return {
+                "family": fam, "model_1": m1, "model_2": m2,
+                "n_days": int(len(daily)), "n_series": int(n_s), "n_windows": int(n_win),
+                "dm_stat_se": dm_se["dm_stat"], "p_value_se": dm_se["p_value"],
+                "dm_stat_ae": dm_ae["dm_stat"], "p_value_ae": dm_ae["p_value"],
+                "p_one_se": dm_se["p_value_one_sided"], "p_one_ae": dm_ae["p_value_one_sided"],
+                "p_hln_se": dm_se["p_hln"], "p_hln_ae": dm_ae["p_hln"],
+                "p_window_se": bb_se["p_two"], "p_window_ae": bb_ae["p_two"],
+                "wilcoxon_p_ae": _wilc(d_ae_s), "wilcoxon_p_se": _wilc(d_se_s),
+                "share_series_model1_better_ae": float(np.mean(d_ae_s < 0)),
+                "wape_diff_pp": float(w_pt), "wape_diff_ci_low": float(w_lo), "wape_diff_ci_high": float(w_hi),
+                "rmse_diff": float(r_pt), "rmse_diff_ci_low": float(r_lo), "rmse_diff_ci_high": float(r_hi),
+                "p_boot_wape": _boot_p(w_diff), "p_boot_rmse": _boot_p(r_diff),
+                "significant_wape_bootstrap": bool(w_lo > 0 or w_hi < 0),
+                "significant_rmse_bootstrap": bool(r_lo > 0 or r_hi < 0),
+            }
+
+        tests: List[Dict[str, Any]] = [
+            _test_pair(m1, m2, fam) for (m1, m2, fam) in self._comparison_pairs(list(preds.keys()), champion)
+        ]
+        self._apply_holm_by_family(tests, {
+            "p_value_se": "p_value_se_holm", "p_value_ae": "p_value_ae_holm", "wilcoxon_p_ae": "wilcoxon_p_ae_holm",
+            "p_one_se": "p_one_se_holm", "p_one_ae": "p_one_ae_holm",
+            "p_boot_wape": "p_boot_wape_holm", "p_boot_rmse": "p_boot_rmse_holm",
+        })
+        for t in tests:
+            sgn_w = t["wape_diff_pp"]
+            sgn_r = t["rmse_diff"]
+            verdicts = {
+                "DM_SE": self._winner(t["dm_stat_se"], t["p_value_se_holm"]),
+                "DM_AE": self._winner(t["dm_stat_ae"], t["p_value_ae_holm"]),
+                "Wilcoxon_AE": self._winner(sgn_w, t["wilcoxon_p_ae_holm"]),
+                "bootstrap_WAPE": self._winner(sgn_w, t["p_boot_wape_holm"]),
+                "bootstrap_RMSE": self._winner(sgn_r, t["p_boot_rmse_holm"]),
+            }
+            t["winner_se_holm"], t["winner_ae_holm"] = verdicts["DM_SE"], verdicts["DM_AE"]
+            t["winner_wilcoxon_holm"] = verdicts["Wilcoxon_AE"]
+            t["winner_wape_bootstrap_holm"], t["winner_rmse_bootstrap_holm"] = verdicts["bootstrap_WAPE"], verdicts["bootstrap_RMSE"]
+            # test jednostronny H1: model_1 (ML) ma mniejszą stratę; Holm w rodzinie
+            t["dm_superior_se"] = bool(t["p_one_se_holm"] < self.ALPHA_TESTS)
+            t["dm_superior_ae"] = bool(t["p_one_ae_holm"] < self.ALPHA_TESTS)
+            t["significant_holm_se"] = verdicts["DM_SE"] != "brak"
+            t["significant_holm_ae"] = verdicts["DM_AE"] != "brak"
+            k1 = sum(1 for v in verdicts.values() if v == "model_1")
+            k2 = sum(1 for v in verdicts.values() if v == "model_2")
+            t["criteria_for_model_1"], t["criteria_for_model_2"] = int(k1), int(k2)
+            if k2 > 0:
+                t["wniosek"] = f"przewaga {t['model_2']} ({k2}/5 kryteriów po Holmie)"
+            elif k1 == 5:
+                t["wniosek"] = f"przewaga {t['model_1']} potwierdzona (5/5 kryteriów po Holmie)"
+            elif k1 > 0:
+                t["wniosek"] = f"przewaga {t['model_1']} częściowa ({k1}/5 kryteriów po Holmie)"
+            else:
+                t["wniosek"] = "brak istotnej różnicy po korekcie Holma"
+
+        # --- Walidacja zapasu bezpieczeństwa: kalibracja na oknach starszych, ocena na oknie testowym ---
+        lead_steps = max(1, int(round(float(getattr(config, "lead_time_days", 7)) / max(1, step_days))))
+        service_level = float(getattr(config, "service_level", 0.95))
+        try:
+            ss_validation = service_level_validation(
+                date_pool, sid_pool, y_pool, preds, split_date=test_start,
+                lead_time_steps=lead_steps, service_level=service_level,
             )
-        return results
+        except Exception as exc:
+            self.logger.warning("Walidacja zapasu bezpieczeństwa pominięta: %s", exc)
+            ss_validation = []
+        older = win_id > 0
+        calibration = {
+            name: pd.DataFrame({"d": date_pool[older], "sid": sid_pool[older], "e": (y_pool - p)[older]})
+            for name, p in preds.items()
+        }
+
+        # --- BWE na wszystkich kroczących oknach (ciągły szereg K*h dni zamiast pojedynczego okna 28 dni) ---
+        # Wariancje zamówień i popytu liczone na długiej próbie (jak w literaturze o efekcie byczego bicza);
+        # poziom zapasu bezpieczeństwa nie wpływa na BWE (stała znosi się w S_t - S_{t-1}).
+        try:
+            bullwhip_pooled = bullwhip_analysis(
+                date_pool, sid_pool, y_pool, preds, lead_time_steps=lead_steps,
+                calibration=calibration, service_level=service_level,
+            )
+        except Exception as exc:
+            self.logger.warning("BWE na wszystkich oknach pominięte: %s", exc)
+            bullwhip_pooled = {}
+
+        # --- Uzgadnianie hierarchii na kroczących oknach (zamiast pojedynczego okna) ---
+        recon_summary, recon_windows = None, None
+        if hier_meta is not None:
+            try:
+                full_df = pd.DataFrame({
+                    "date": pd.to_datetime(timestamps), "sid": np.asarray(series_ids).astype(str),
+                    "store": hier_meta["store"], "cat": hier_meta["cat"], "y": np.asarray(y, float),
+                })
+                bounds = [(row_start[j], row_end[j]) for j in range(n_win)]
+                recon_summary, recon_windows = evaluate_reconciliation_rolling(
+                    full_df, bounds, preds, pool0, alpha=self.ALPHA_TESTS)
+            except Exception as exc:
+                self.logger.warning("Uzgadnianie na kroczących oknach pominięte: %s", exc)
+
+        tuning_separated = bool(tuning_end is not None and pd.Timestamp(tuning_end) <= pd.Timestamp(window_starts[-1]))
+        return {
+            "tuning_separated": tuning_separated,
+            "reconciliation_summary": recon_summary,
+            "reconciliation_per_window": recon_windows,
+            "safety_stock_validation": ss_validation,
+            "_calibration": calibration,
+            "_bullwhip_pooled": bullwhip_pooled,
+            "n_windows": int(n_win),
+            "horizon_steps": int(h_steps),
+            "window_starts": window_starts,
+            "champion": champion,
+            "champion_criterion": "RMSE na wspólnej próbie wszystkich kroczących okien",
+            "pooled_rmse_ranking": sorted(((r["model"], r["RMSE"]) for r in pooled), key=lambda t: t[1]),
+            "n_series": int(n_s),
+            "n_obs": int(n_pool),
+            "bootstrap_reps": int(n_boot),
+            "excluded_models": [n for n in evaluations if n not in preds],
+            "sarimax_included": bool(sar_names and bool(getattr(config, "rolling_sarimax", True))),
+            "per_window": per_window,
+            "pooled": pooled,
+            "bias_diagnostics": bias_diag,
+            "tests": tests,
+            "caveat": (
+                (
+                    "Hiperparametry Optuny dobrano wyłącznie na danych sprzed najstarszego okna ewaluacyjnego "
+                    "(strojenie rozdzielone od oceny). "
+                    if tuning_separated else
+                    "Hiperparametry Optuny dobrano na danych sprzed okna walidacyjnego, które częściowo pokrywają się "
+                    "z okresem wcześniejszych okien (obciążenie optymistyczne dla modeli ML). "
+                ) +
+                "Parametry modeli ML oraz rzędy i parametry SARIMAX ponownie dopasowano przed każdym oknem "
+                "(wyłącznie na danych sprzed okna). "
+                + (
+                    "Progi winsoryzacji odstających estymowano na danych sprzed najstarszego okna. "
+                    if tuning_separated else
+                    "Próg winsoryzacji odstających estymowano na danych do początku okna testowego. "
+                ) +
+                "Wartości p skorygowano metodą Holma osobno w rodzinie (ML vs klasyczny: "
+                f"{sum(1 for t in tests if t['family'] == 'ML vs klasyczny')} par; ML vs ML: "
+                f"{sum(1 for t in tests if t['family'] == 'ML vs ML')} pary) "
+                "i osobno dla każdej miary; wniosek o przewadze wymaga zgodności kryteriów (DM-SE, DM-AE, Wilcoxon, "
+                "bootstrap WAPE i RMSE)."
+            ),
+        }
 
     @classmethod
     def diebold_mariano_test(
@@ -1793,6 +2408,27 @@ class ForecastingPipelineService:
         return cls._diebold_mariano_from_loss_diff(d=d, h=h)
 
     @staticmethod
+    def _window_level_t_p(d: np.ndarray, n_windows: int) -> Dict[str, float]:
+        """
+        Test t na średnich różnic strat z K rozłącznych okien prognozy (jednostka = okno, df = K-1).
+        Okna mają różne punkty startowe prognoz i są praktycznie niezależne, natomiast błędy wewnątrz okna
+        (wspólny początek, kroki 1..h) są silnie skorelowane. Statystyka DM na ciągłym szeregu dziennym
+        zakłada zależność typu MA(h-1) i na takiej strukturze jest liberalna (symulacje: rozmiar ok. 10-11%
+        zamiast 5%); test na średnich okien zachowuje nominalny poziom. Zwraca p jednostronne (H1: strata
+        modelu 1 mniejsza) i dwustronne.
+        """
+        d = np.asarray(d, dtype=float)
+        K = int(n_windows)
+        if K < 3 or len(d) < K or not np.isfinite(d).all():
+            return {"p_one": 1.0, "p_two": 1.0}
+        m = np.array([c.mean() for c in np.array_split(d, K)])
+        sd = float(m.std(ddof=1))
+        if sd <= 1e-15:
+            return {"p_one": 0.0 if m.mean() < 0 else 1.0, "p_two": 0.0 if m.mean() != 0 else 1.0}
+        t = float(m.mean() / (sd / math.sqrt(K)))
+        return {"p_one": float(stats.t.cdf(t, K - 1)), "p_two": float(2.0 * stats.t.sf(abs(t), K - 1))}
+
+    @staticmethod
     def _diebold_mariano_from_loss_diff(
         d: np.ndarray,
         h: int = 1,
@@ -1803,6 +2439,7 @@ class ForecastingPipelineService:
             return {
                 "dm_stat": 0.0,
                 "p_value": 1.0,
+                "p_value_one_sided": 1.0,
                 "interpretation": "Zbyt krótka próba testowa dla testu DM.",
             }
 
@@ -1821,6 +2458,7 @@ class ForecastingPipelineService:
             return {
                 "dm_stat": 0.0,
                 "p_value": 1.0,
+                "p_value_one_sided": 1.0,
                 "interpretation": "Brak istotnej różnicy (zerowa wariancja długookresowa).",
             }
 
@@ -1831,6 +2469,8 @@ class ForecastingPipelineService:
         )
         dm_stat = float(dm_raw * hln_factor)
         p_value = float(2.0 * stats.t.sf(abs(dm_stat), df=n - 1))
+        # H1 (jednostronna): strata modelu 1 jest MNIEJSZA niż modelu 2 (dm_stat < 0)
+        p_one = float(stats.t.cdf(dm_stat, df=n - 1))
 
         if p_value < 0.05:
             winner = "Model 1" if dm_stat < 0 else "Model 2"
@@ -1841,6 +2481,7 @@ class ForecastingPipelineService:
         return {
             "dm_stat": dm_stat,
             "p_value": p_value,
+            "p_value_one_sided": p_one,
             "interpretation": interp,
         }
 
@@ -1890,20 +2531,33 @@ class ForecastingPipelineService:
                 )
                 ablation_model_label = target_eval.name
 
-        base_rmse = target_eval.metrics["RMSE"]
-        base_mae = target_eval.metrics["MAE"]
+        reported_rmse = float(target_eval.metrics["RMSE"])
+        reported_mae = float(target_eval.metrics["MAE"])
         estimator = target_eval.fitted_estimator
 
-        if len(X_train) > max_rows:
+        # Spójna wartość odniesienia: wszystkie warianty (pełny i bez grupy) są dopasowywane TĄ SAMĄ
+        # procedurą (klon estymatora, te same dane treningowe/podpróba, ta sama ewaluacja), dzięki czemu
+        # różnica ΔRMSE wynika wyłącznie z usunięcia grupy cech. RMSE modelu raportowanego w rankingu
+        # podajemy osobno jako wartość informacyjną.
+        subsampled = len(X_train) > max_rows
+        if subsampled:
             idx = subsample_rows(np.arange(len(X_train)), max_rows, np.random.default_rng(random_state))
             X_train, y_train = X_train.iloc[idx], y_train[idx]
-            est_ref = clone(estimator)
-            est_ref.fit(X_train, y_train)
-            p_ref = np.asarray(est_ref.predict(X_test), dtype=float)
-            if np.min(y_train) >= 0:
-                p_ref = np.maximum(0.0, p_ref)
-            base_rmse = float(np.sqrt(mean_squared_error(y_test, p_ref)))
-            base_mae = float(mean_absolute_error(y_test, p_ref))
+        est_ref = clone(estimator)
+        est_ref.fit(X_train, y_train)
+        p_ref = np.asarray(est_ref.predict(X_test), dtype=float)
+        if np.min(y_train) >= 0:
+            p_ref = np.maximum(0.0, p_ref)
+        base_rmse = float(np.sqrt(mean_squared_error(y_test, p_ref)))
+        base_mae = float(mean_absolute_error(y_test, p_ref))
+        rel_gap = (base_rmse - reported_rmse) / reported_rmse * 100.0 if reported_rmse > 1e-12 else 0.0
+        reference_note = (
+            f"RMSE pełnego zestawu cech w ablacji (refit referencyjny, {len(X_train)} wierszy"
+            f"{', podpróba' if subsampled else ''}) = {base_rmse:.4f}; RMSE modelu w rankingu testowym = "
+            f"{reported_rmse:.4f} (różnica {rel_gap:+.2f}%). "
+            + ("Wartości są zgodne." if abs(rel_gap) < 0.05 else
+               "Różnica wynika z innego zbioru uczącego/podpróbkowania; ΔRMSE liczono względem wartości referencyjnej.")
+        )
 
         entries: List[Dict[str, Any]] = [
             {
@@ -1960,6 +2614,8 @@ class ForecastingPipelineService:
             "evaluated_model": ablation_model_label,
             "baseline_rmse": base_rmse,
             "baseline_mae": base_mae,
+            "reported_test_rmse": reported_rmse,
+            "reference_note": reference_note,
             "ablation_table": entries_sorted,
         }
 
@@ -1972,122 +2628,214 @@ class ForecastingPipelineService:
         config: PipelineConfig,
         cancel_event: Optional[threading.Event] = None,
         group_values: Optional[np.ndarray] = None,
+        timestamps: Optional[np.ndarray] = None,
+        horizon_steps: int = 28,
+        monitor: Optional[ResourceMonitor] = None,
     ) -> Dict[str, Any]:
-        t_seq_overhead_start = time.perf_counter()
+        """
+        Pomiar skalowalności na RZECZYWISTYCH, najbardziej czasochłonnych etapach potoku
+        (a nie na mikrobenchmarku narzutu szeregowania):
 
-        task_row_cap = 10_000
-        tasks_map: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        1. `sarimax` — rzeczywisty worker SARIMAX (`sarimax_fit_series`: wybór specyfikacji wg AIC
+           + prognozy z kroczącym początkiem) uruchamiany w puli PROCESÓW dla p = 1, 2, 4, 6, 12
+           na liczbie szeregów `scalability_series` (domyślnie 16, najdłuższe szeregi, kolejność LPT).
+        2. `model_training` — rzeczywiste dopasowanie modelu gradientowego (LightGBM/XGBoost, funkcja
+           straty Tweedie dla y >= 0) na macierzy cech X o rozmiarze takim jak w strojeniu
+           (do `tuning_max_rows` wierszy), z n_jobs = p (równoległość wątkowa wewnątrz modelu).
 
-        def _task(idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-            if len(idx) > task_row_cap:
-                idx = idx[-task_row_cap:]
-            xs = np.nan_to_num(X.iloc[idx].to_numpy(dtype=np.float32), nan=0.0)
-            return xs, np.asarray(y[idx], dtype=np.float64)
-
-        if group_values is not None and len(group_values) == len(y):
-            codes, uniques = pd.factorize(np.asarray(group_values).astype(str), sort=False)
-            counts = np.bincount(codes)
-            top = np.argsort(-counts)[:24]
-            for c in top:
-                if counts[c] >= 8:
-                    tasks_map[str(uniques[c])] = _task(np.flatnonzero(codes == c))
-
-        if len(tasks_map) < 2:
-            tasks_map = {}
-            n_blocks = 6
-            block_size = max(10, len(y) // n_blocks)
-            for i in range(n_blocks):
-                end_i = len(y) - i * max(1, block_size // 3)
-                start_i = max(0, end_i - block_size)
-                if end_i - start_i >= 8:
-                    tasks_map[f"Okno_{i + 1}"] = _task(np.arange(start_i, end_i))
-
-        weighted_list: List[Tuple[str, float]] = [
-            (tid, float(len(y_t) * max(1, X_t.shape[1])))
-            for tid, (X_t, y_t) in tasks_map.items()
-        ]
-        weighted_list.sort(key=lambda item: item[1], reverse=True)
-        weighted_list = weighted_list[:24]
-        seq_prep_time = time.perf_counter() - t_seq_overhead_start
-
-        cpu_count = os.cpu_count() or 1
+        Dla każdego etapu i każdego p mierzony jest czas ścianowy T(p) oraz szczytowe RSS
+        (proces główny + procesy potomne). Zwracany jest etap dominujący (największe T(1))
+        w polach zgodnych ze starym formatem oraz pełne wyniki w `stages`.
+        """
         worker_counts = [1, 2, 4, 6, 12]
+        cpu_count = os.cpu_count() or 1
+        mon = monitor or ResourceMonitor(float(getattr(config, "ram_limit_gb", 8.0) or 8.0), self.logger)
+        n_bench_series = int(getattr(config, "scalability_series", 24) or 24)
+        stages: Dict[str, Dict[str, Any]] = {}
 
-        def execute_worker_queue(task_ids: List[str]) -> float:
-            t_local = time.perf_counter()
-            for tid in task_ids:
-                X_sub, y_sub = tasks_map[tid]
-                model = RandomForestRegressor(
-                    n_estimators=25,
-                    max_depth=6,
-                    random_state=42,
-                    n_jobs=1,
-                )
-                model.fit(X_sub, y_sub)
-                _ = model.predict(X_sub[-min(5, len(X_sub)) :])
-            return time.perf_counter() - t_local
+        n_repeats = max(1, int(getattr(config, "scalability_repeats", 2) or 2))
 
-        # Rozgrzewka (eliminuje narzut inicjalizacji przed pomiarem T(1))
-        if weighted_list:
-            _ = execute_worker_queue([weighted_list[0][0]])
+        def _best_of(fn) -> float:
+            """Czas ścianowy: minimum z n_repeats powtórzeń (zalecenie dla mikropomiarów, np. timeit)."""
+            vals = []
+            for _ in range(n_repeats):
+                t0 = time.perf_counter()
+                fn()
+                vals.append(time.perf_counter() - t0)
+            return float(min(vals))
 
-        empirical_times: Dict[int, float] = {}
-        lpt_schedules: Dict[int, Dict[str, Any]] = {}
+        def _finish_stage(name: str, label: str, times: Dict[int, float], peaks: Dict[int, float],
+                          n_tasks: int, backend: str, startup: Optional[Dict[int, float]] = None) -> Dict[str, Any]:
+            t1 = max(times[1], 1e-9)
+            speed = [t1 / max(times[p], 1e-9) for p in worker_counts]
+            eff = [s / p for s, p in zip(speed, worker_counts)]
+            # Estymacja ułamka sekwencyjnego s z pomiarów (mediana po p > 1; bez przetrenowanych p > liczba rdzeni)
+            usable = [p for p in worker_counts if 1 < p <= cpu_count] or [p for p in worker_counts if p > 1]
+            s_est = []
+            for p in usable:
+                s_emp = speed[worker_counts.index(p)]
+                s_est.append(float(np.clip(((1.0 / max(s_emp, 1e-6)) - (1.0 / p)) / (1.0 - 1.0 / p), 0.0, 1.0)))
+            s_ser = float(np.median(s_est)) if s_est else 1.0
+            # Ograniczenie ziarnistości: przy n zadaniach o zbliżonym koszcie S(p) <= n / ceil(n / p)
+            gran = [float(n_tasks / math.ceil(n_tasks / p)) if n_tasks > 0 else float(p) for p in worker_counts]
+            warns: List[str] = []
+            if backend == "processes" and n_tasks < 2 * max(worker_counts):
+                warns.append(
+                    f"Liczba zadań ({n_tasks}) jest mniejsza niż 2·p_max ({2 * max(worker_counts)}): przyspieszenie "
+                    f"ogranicza ziarnistość (S(p) <= n/ceil(n/p)), a nie ułamek sekwencyjny Amdahla.")
+            if any(sp < 1.0 for p, sp in zip(worker_counts, speed) if p > 1):
+                warns.append("S(p) < 1 dla części p: narzut równoległości przewyższa zysk (zbyt mało pracy na zadanie).")
+            if any(p > cpu_count for p in worker_counts):
+                warns.append(f"p > liczba rdzeni logicznych ({cpu_count}): pomiary dla tych p dotyczą nadsubskrypcji.")
+            return {
+                "name": name,
+                "label": label,
+                "backend": backend,
+                "worker_counts": list(worker_counts),
+                "empirical_times_sec": [times[p] for p in worker_counts],
+                "empirical_speedup": speed,
+                "parallel_efficiency": eff,
+                "amdahl_theoretical_speedup": [1.0 / (s_ser + (1.0 - s_ser) / p) for p in worker_counts],
+                "serial_fraction_s": s_ser,
+                "max_theoretical_speedup": 1.0 / max(s_ser, 1e-6),
+                "peak_rss_gb_by_p": {int(p): float(peaks[p]) for p in worker_counts},
+                "n_tasks": int(n_tasks),
+                "granularity_bound_by_p": gran,
+                "pool_startup_sec_by_p": ({int(k): float(v) for k, v in startup.items()} if startup else {}),
+                "repeats": int(n_repeats),
+                "warnings": warns,
+            }
 
-        for p in worker_counts:
-            self._check_cancelled(cancel_event)
-            schedule_info = self._compute_lpt_schedule(weighted_list, num_workers=p)
-            lpt_schedules[p] = schedule_info
-            assignments: Dict[int, List[str]] = schedule_info["assignments"]
+        # ---------- Etap 1: SARIMAX (rzeczywisty worker, pula procesów) ----------
+        lpt_weights: List[Tuple[str, float]] = []
+        if HAS_STATSMODELS and group_values is not None and timestamps is not None and len(group_values) == len(y):
+            try:
+                s_period = max(2, int(getattr(config, "seasonal_period", 7)))
+                fw = int(getattr(config, "sarimax_fit_window", 0))
+                fit_window = 10**9 if fw <= 0 else max(4 * s_period, fw)
+                non_negative = bool(np.nanmin(y) >= 0.0) if len(y) else True
+                df_idx = pd.DataFrame({
+                    "row_idx": np.arange(len(y)),
+                    "date": pd.to_datetime(timestamps),
+                    "series_id": np.asarray(group_values).astype(str),
+                    "y": np.asarray(y, dtype=float),
+                })
+                groups = sorted(df_idx.groupby("series_id", observed=True), key=lambda kv: len(kv[1]), reverse=True)
+                groups = [g for g in groups if len(g[1]) >= 8][:max(2, n_bench_series)]
+                payloads: List[Dict[str, Any]] = []
+                for sid, grp in groups:
+                    g = grp.sort_values("date")
+                    n = len(g)
+                    h = int(min(horizon_steps, max(1, n // 4)))
+                    val_loc = np.zeros(n, dtype=bool)
+                    val_loc[n - h:] = True            # punkty oceny jak w walidacji (ostatnie h obserwacji)
+                    tr_loc = ~val_loc
+                    payloads.append({
+                        "sid": str(sid), "r_idx": g["row_idx"].to_numpy(dtype=int),
+                        "y_seq": g["y"].to_numpy(dtype=np.float64), "exog": None,
+                        "tr_core_local": tr_loc, "val_local": val_loc, "test_local": np.zeros(n, dtype=bool),
+                        "n_full_train": int(tr_loc.sum()), "horizon": int(horizon_steps), "s_period": s_period,
+                        "fit_window": fit_window, "non_negative": non_negative,
+                    })
+                if len(payloads) >= 4:
+                    lpt_weights = [(p_["sid"], float(len(p_["y_seq"]))) for p_ in payloads]
+                    from concurrent.futures import ProcessPoolExecutor
+                    sarimax_fit_series(payloads[-1])      # rozgrzewka (import statsmodels w procesie głównym)
+                    times: Dict[int, float] = {}
+                    peaks: Dict[int, float] = {}
+                    startup: Dict[int, float] = {}
+                    smallest = min(payloads, key=lambda pl: len(pl["y_seq"]))
+                    for p in worker_counts:
+                        self._check_cancelled(cancel_event)
+                        gc.collect()
+                        with mon.sample_peak() as sampler:
+                            if p == 1:
+                                times[p] = _best_of(lambda: [sarimax_fit_series(pl) for pl in payloads])
+                            else:
+                                # pula rozgrzana PRZED pomiarem (start procesów i import statsmodels na Windows
+                                # to jednorazowy koszt); koszt startu raportowany osobno (pool_startup_sec_by_p)
+                                t_s = time.perf_counter()
+                                with ProcessPoolExecutor(max_workers=p) as pool:
+                                    for fut in [pool.submit(sarimax_fit_series, smallest) for _ in range(p)]:
+                                        fut.result()
+                                    startup[p] = time.perf_counter() - t_s
+                                    times[p] = _best_of(
+                                        lambda: [f.result() for f in [pool.submit(sarimax_fit_series, pl) for pl in payloads]])
+                        peaks[p] = sampler.peak_gb
+                    stages["sarimax"] = _finish_stage(
+                        "sarimax", "SARIMAX (rzeczywisty worker, pula procesów)", times, peaks,
+                        len(payloads), "processes", startup)
+            except PipelineCancelledError:
+                raise
+            except Exception as exc:
+                self.logger.warning("Benchmark etapu SARIMAX pominięty: %s", exc)
+                stages.pop("sarimax", None)
 
-            t_p_start = time.perf_counter()
-            if p == 1:
-                execute_worker_queue(assignments[0])
-            else:
-                with ThreadPoolExecutor(max_workers=p) as executor:
-                    futures = [
-                        executor.submit(execute_worker_queue, assignments[w_id])
-                        for w_id in range(p)
-                        if assignments[w_id]
-                    ]
-                    for fut in as_completed(futures):
-                        _ = fut.result()
+        # ---------- Etap 2: trening modelu gradientowego (rzeczywiste X, y; n_jobs = p) ----------
+        try:
+            cap = int(getattr(config, "tuning_max_rows", 200_000) or 200_000)
+            n_rows = len(y)
+            if n_rows >= 200 and (HAS_LIGHTGBM or HAS_XGBOOST):
+                rng = np.random.default_rng(int(getattr(config, "random_state", 42) or 42))
+                idx = np.sort(rng.choice(n_rows, size=min(cap, n_rows), replace=False))
+                Xb = np.nan_to_num(X.iloc[idx].to_numpy(dtype=np.float32), nan=0.0)
+                yb = np.asarray(y, dtype=np.float64)[idx]
+                use_tw = bool(np.nanmin(yb) >= 0.0)
 
-            empirical_times[p] = seq_prep_time + (time.perf_counter() - t_p_start)
+                def _fit(p: int) -> None:
+                    if HAS_LIGHTGBM:
+                        mdl = lgb.LGBMRegressor(
+                            n_estimators=200, num_leaves=63, learning_rate=0.1, n_jobs=p, random_state=42,
+                            objective="tweedie" if use_tw else "regression", verbose=-1)
+                    else:
+                        mdl = xgb.XGBRegressor(
+                            n_estimators=200, max_depth=6, learning_rate=0.1, n_jobs=p, random_state=42,
+                            tree_method="hist", objective="reg:tweedie" if use_tw else "reg:squarederror")
+                    mdl.fit(Xb, yb)
 
-        t1 = empirical_times[1]
-        empirical_speedups = [t1 / max(empirical_times[p], 1e-9) for p in worker_counts]
-        efficiencies = [s_p / p for s_p, p in zip(empirical_speedups, worker_counts)]
+                _fit(1)  # rozgrzewka
+                times2: Dict[int, float] = {}
+                peaks2: Dict[int, float] = {}
+                for p in worker_counts:
+                    self._check_cancelled(cancel_event)
+                    gc.collect()
+                    with mon.sample_peak() as sampler:
+                        times2[p] = _best_of(lambda: _fit(p))
+                    peaks2[p] = sampler.peak_gb
+                stages["model_training"] = _finish_stage(
+                    "model_training",
+                    "Trening modelu gradientowego (LightGBM/XGBoost, wątki)", times2, peaks2, 1, "threads")
+        except PipelineCancelledError:
+            raise
+        except Exception as exc:
+            self.logger.warning("Benchmark etapu treningu modelu pominięty: %s", exc)
+            stages.pop("model_training", None)
 
-        # Rzetelna estymacja ułamka sekwencyjnego s bez zmyślania stałej 0.25
-        s_estimates: List[float] = []
-        for p, s_emp in zip(worker_counts, empirical_speedups):
-            if p > 1:
-                denom = 1.0 - (1.0 / p)
-                numer = (1.0 / max(s_emp, 1e-6)) - (1.0 / p)
-                s_est = float(np.clip(numer / denom, 0.01, 1.0))
-                s_estimates.append(s_est)
+        if not stages:
+            # Awaryjnie: brak statsmodels/boostingu i za mało szeregów — wynik pusty, ale zgodny formatem
+            stages["none"] = _finish_stage(
+                "none", "brak danych do pomiaru", {p: 1.0 for p in worker_counts},
+                {p: 0.0 for p in worker_counts}, 0, "none")
 
-        serial_fraction_s = float(np.median(s_estimates)) if s_estimates else 1.0
-        amdahl_theoretical = [
-            1.0 / (serial_fraction_s + (1.0 - serial_fraction_s) / p) for p in worker_counts
-        ]
-        max_theoretical_speedup = 1.0 / max(serial_fraction_s, 1e-6)
+        dominant = max(stages.values(), key=lambda st: st["empirical_times_sec"][0])
+        if not lpt_weights:
+            lpt_weights = [(f"zadanie_{i}", 1.0) for i in range(max(1, dominant["n_tasks"]))]
+        lpt_schedules = {p: self._compute_lpt_schedule(lpt_weights, num_workers=p) for p in worker_counts}
 
-        return {
-            "worker_counts": worker_counts,
-            "empirical_times_sec": [empirical_times[p] for p in worker_counts],
-            "empirical_speedup": empirical_speedups,
-            "amdahl_theoretical_speedup": amdahl_theoretical,
-            "parallel_efficiency": efficiencies,
-            "serial_fraction_s": serial_fraction_s,
-            "parallel_fraction_p": max(0.0, 1.0 - serial_fraction_s),
-            "max_theoretical_speedup": max_theoretical_speedup,
-            "n_scheduled_tasks": len(weighted_list),
+        out = {k: dominant[k] for k in (
+            "worker_counts", "empirical_times_sec", "empirical_speedup", "amdahl_theoretical_speedup",
+            "parallel_efficiency", "serial_fraction_s", "max_theoretical_speedup")}
+        out.update({
+            "parallel_fraction_p": max(0.0, 1.0 - dominant["serial_fraction_s"]),
+            "n_scheduled_tasks": dominant["n_tasks"],
             "cpu_count": cpu_count,
             "oversubscribed_p": [p for p in worker_counts if p > cpu_count],
             "lpt_schedules": lpt_schedules,
-        }
+            "dominant_stage": dominant["name"],
+            "stages": stages,
+            "measurement": "real_stages",
+        })
+        return out
 
     @staticmethod
     def _compute_lpt_schedule(

@@ -11,6 +11,7 @@ Grupy cech (odpowiadają grupom analizy ablacji):
 - Kalendarz i sezonowość           : dzień tygodnia, miesiąc, rok, kwartał, sinusoidy, święta ruchome (Wielkanoc),
                                      odległość od najbliższego święta,
 - Zmienne egzogeniczne             : promocje, ceny (poziom, relacja do średniej, zmiana), SNAP, otwarcie sklepu, itp.
+                                     (zmienne nieznane w przyszłości, np. cena ropy, wchodzą z opóźnieniem h)
 
 Implementacja jest w pełni zwektoryzowana (sumy skumulowane na układzie płaskim), liczona
 w blokach szeregów (chunking) pod budżet RAM i opcjonalnie równolegle w puli wątków (LPT).
@@ -46,6 +47,13 @@ EXOG_WHITELIST: Tuple[str, ...] = (
     "school_holiday",
     "dcoilwtico",
 )
+
+# Zmienne egzogeniczne, których wartość w dniu prognozowanego popytu NIE jest znana w chwili
+# wystawienia prognozy (h kroków wcześniej), np. notowania cen ropy. Do macierzy cech trafia dla
+# nich wartość sprzed h kroków (ostatnia znana), a nie z dnia prognozy. Pozostałe zmienne z listy
+# (promocje, święta, ferie, SNAP, ceny sklepowe, otwarcie sklepu) są planowane z wyprzedzeniem
+# i mogą być użyte z dnia prognozy.
+EXOG_UNKNOWN_IN_FUTURE: Tuple[str, ...] = ("dcoilwtico",)
 
 HIERARCHY_PASSTHROUGH: Dict[str, str] = {
     "group_primary": "group_primary",
@@ -186,9 +194,6 @@ def build_calendar_table(
     return cal
 
 
-# ----------------------------------------------------------------------
-# BLOK SZEREGÓW: CECHY ZALEŻNE OD CELU I ZMIENNYCH EGZOGENICZNYCH
-# ----------------------------------------------------------------------
 
 
 def _chunk_features(
@@ -251,7 +256,11 @@ def _chunk_features(
 
     # --- Zmienne egzogeniczne i interakcje ---
     for name, arr in exog.items():
-        feats[name] = arr.astype(np.float32)
+        if name in EXOG_UNKNOWN_IN_FUTURE:
+            # ostatnia wartość znana w chwili prognozy: z dnia t-h (brak wycieku z przyszłości)
+            feats[name] = grouped_shift(arr, row_start, h)
+        else:
+            feats[name] = arr.astype(np.float32)
 
     if "price" in exog:
         price = exog["price"].astype(np.float32)
@@ -273,10 +282,6 @@ def _chunk_features(
 
     return feats
 
-
-# ----------------------------------------------------------------------
-# GŁÓWNY GENERATOR CECH
-# ----------------------------------------------------------------------
 
 
 def _regularize_grid(df: pd.DataFrame, step_days: int, max_expansion: float = 3.0) -> pd.DataFrame:

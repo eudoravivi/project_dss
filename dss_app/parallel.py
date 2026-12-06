@@ -107,6 +107,10 @@ def run_lpt_tasks(
     return results, schedule
 
 
+# ----------------------------------------------------------------------
+# MONITOR PAMIĘCI RAM (M_max)
+# ----------------------------------------------------------------------
+
 
 class ResourceMonitor:
     """
@@ -121,13 +125,25 @@ class ResourceMonitor:
         self._proc = psutil.Process(os.getpid()) if HAS_PSUTIL else None
         self.snapshots: Dict[str, float] = {}
 
-    def rss_gb(self) -> float:
+    def rss_gb(self, include_children: bool = True) -> float:
+        """RSS procesu głównego wraz (domyślnie) ze wszystkimi procesami potomnymi (np. pula SARIMAX)."""
         if self._proc is None:
             return 0.0
         try:
-            return float(self._proc.memory_info().rss) / (1024**3)
+            total = int(self._proc.memory_info().rss)
+            if include_children:
+                for ch in self._proc.children(recursive=True):
+                    try:
+                        total += int(ch.memory_info().rss)
+                    except Exception:  # proces potomny mógł się zakończyć
+                        continue
+            return float(total) / (1024**3)
         except Exception:  # pragma: no cover
             return 0.0
+
+    def sample_peak(self, interval_sec: float = 0.05) -> "PeakSampler":
+        """Kontekst próbkujący RSS (proces główny + potomne) w tle i zapamiętujący szczyt."""
+        return PeakSampler(self, interval_sec)
 
     def available_gb(self) -> float:
         if not HAS_PSUTIL:
@@ -161,6 +177,35 @@ class ResourceMonitor:
         self.logger.warning(
             "Zużycie RAM %.2f GB przekracza limit %.2f GB (etap: %s).", rss, self.ram_limit_gb, label
         )
+
+
+class PeakSampler:
+    """Wątek próbkujący sumaryczne RSS (proces główny + potomne); wynik: `peak_gb` po wyjściu z kontekstu."""
+
+    def __init__(self, monitor: "ResourceMonitor", interval_sec: float = 0.05) -> None:
+        self._mon = monitor
+        self._interval = float(interval_sec)
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.peak_gb = 0.0
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.peak_gb = max(self.peak_gb, self._mon.rss_gb(include_children=True))
+            self._stop.wait(self._interval)
+
+    def __enter__(self) -> "PeakSampler":
+        self.peak_gb = self._mon.rss_gb(include_children=True)
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        self.peak_gb = max(self.peak_gb, self._mon.rss_gb(include_children=True))
+        self._mon.peak_gb = max(self._mon.peak_gb, self.peak_gb)
 
 
 def plan_worker_count(

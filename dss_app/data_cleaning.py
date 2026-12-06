@@ -10,8 +10,10 @@ Odpowiada za:
 2. Matematyczną estymację brakujących danych:
    - `seasonal_ffill` (domyślnie, przyczynowa): wartość z poprzedniego okresu sezonowego,
      następnie ostatnia znana obserwacja (bez użycia przyszłości),
-   - `interpolate`: interpolacja liniowa wewnątrz szeregu (nieprzyczynowa),
    - `ffill`, `zero`.
+   Interpolacja liniowa (korzystająca z przyszłych wartości szeregu) została usunięta, aby
+   deklaracja wyłącznie przyczynowej imputacji była prawdziwa; zgłoszenie `interpolate`
+   jest zastępowane metodą `seasonal_ffill` (z ostrzeżeniem w logu).
    Zmienne egzogeniczne: ceny — propagacja wartości w obrębie szeregu; flagi — zero.
 
 WAŻNE (brak przecieku informacji): progi odstających są estymowane wyłącznie na danych
@@ -47,7 +49,7 @@ class CleaningConfig:
     outlier_method: str = "iqr"  # "none" | "iqr" | "zscore"
     iqr_k: float = 3.0
     z_thresh: float = 4.0
-    imputation: str = "seasonal_ffill"  # "seasonal_ffill" | "interpolate" | "ffill" | "zero"
+    imputation: str = "seasonal_ffill"  # "seasonal_ffill" | "ffill" | "zero" (wszystkie przyczynowe)
     season_steps: int = 7
     clip_negative: bool = True
     min_positive_obs: int = 8
@@ -73,17 +75,11 @@ def _impute_target(
         return y, 0
 
     out = y.astype(np.float32, copy=True)
+    if method == "interpolate":  # metoda nieprzyczynowa — usunięta
+        logging.getLogger(__name__).warning(
+            "Imputacja 'interpolate' korzysta z przyszłości szeregu i nie jest już wspierana — użyto 'seasonal_ffill'.")
+        method = "seasonal_ffill"
     if method == "zero":
-        out[np.isnan(out)] = 0.0
-    elif method == "interpolate":
-        has_nan = np.unique(codes[np.isnan(out)])
-        for code in has_nan:
-            sel = np.flatnonzero(codes == code)
-            s = pd.Series(out[sel])
-            out[sel] = (
-                s.interpolate(method="linear", limit=14, limit_area="inside").to_numpy(np.float32)
-            )
-        out = _ffill_grouped(out, row_start)
         out[np.isnan(out)] = 0.0
     elif method == "ffill":
         out = _ffill_grouped(out, row_start)
